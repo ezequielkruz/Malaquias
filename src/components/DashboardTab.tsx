@@ -9,7 +9,12 @@ import {
   TrendingUp,
   Wallet,
 } from 'lucide-react';
-import type { BankAccount, PeriodSnapshot, Transaction } from '../types/finance';
+import type {
+  BankAccount,
+  CreditCardConfig,
+  PeriodSnapshot,
+  Transaction,
+} from '../types/finance';
 import {
   computeCumulativeAndFutureOverview,
   computeDashboardSummary,
@@ -22,6 +27,7 @@ interface DashboardTabProps {
   mes: number;
   transactions: Transaction[];
   banks: BankAccount[];
+  cartoes?: CreditCardConfig[];
   periods: Record<string, PeriodSnapshot>;
   titulares: string[];
   theme?: ThemeId;
@@ -127,6 +133,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
   mes,
   transactions,
   banks,
+  cartoes = [],
   periods,
   titulares,
   theme,
@@ -138,8 +145,8 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
   const [hoveredTimelineKey, setHoveredTimelineKey] = useState<string | null>(null);
 
   const summary = useMemo(
-    () => computeDashboardSummary(transactions, banks, selectedTitular),
-    [transactions, banks, selectedTitular],
+    () => computeDashboardSummary(transactions, banks, selectedTitular, cartoes),
+    [transactions, banks, selectedTitular, cartoes],
   );
 
   const overview = useMemo(
@@ -240,7 +247,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
             <span>Total Receitas</span>
             <ArrowUpRight className="w-4 h-4 text-[var(--semantic-income)]" aria-hidden="true" />
           </div>
-          <p className="mt-2.5 font-mono-nums text-2xl font-bold text-[var(--semantic-income)]">
+          <p className="mt-2.5 font-mono-nums text-2xl font-bold text-[var(--semantic-income)] whitespace-nowrap">
             {formatBRL(summary.totalReceitas)}
           </p>
           <p className="mt-1 text-xs font-medium text-[var(--text-secondary)]">Entradas no período</p>
@@ -251,7 +258,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
             <span>Total Despesas</span>
             <ArrowDownRight className="w-4 h-4 text-[var(--semantic-expense)]" aria-hidden="true" />
           </div>
-          <p className="mt-2.5 font-mono-nums text-2xl font-bold text-[var(--semantic-expense)]">
+          <p className="mt-2.5 font-mono-nums text-2xl font-bold text-[var(--semantic-expense)] whitespace-nowrap">
             {formatBRL(summary.totalDespesas)}
           </p>
           <p className="mt-1 text-xs font-medium text-[var(--text-secondary)]">Saídas no período</p>
@@ -263,7 +270,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
             <Wallet className="w-4 h-4 text-[var(--accent-gold)]" aria-hidden="true" />
           </div>
           <p
-            className={`mt-2.5 font-mono-nums text-2xl font-bold ${
+            className={`mt-2.5 font-mono-nums text-2xl font-bold whitespace-nowrap ${
               summary.saldoMes >= 0
                 ? 'text-[var(--semantic-income)]'
                 : 'text-[var(--semantic-expense)]'
@@ -307,13 +314,13 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
             <span>Patrimônio Investido</span>
             <Landmark className="w-4 h-4 text-[var(--accent-blue)]" aria-hidden="true" />
           </div>
-          <p className="mt-2.5 font-mono-nums text-2xl font-bold text-[var(--accent-blue)]">
+          <p className="mt-2.5 font-mono-nums text-2xl font-bold text-[var(--accent-blue)] whitespace-nowrap">
             {formatBRL(summary.patrimonioInvestido)}
           </p>
           <button
             type="button"
             onClick={onNavigateToBancos}
-            className="mt-1 text-xs font-semibold text-[var(--accent-blue)] underline-offset-2 hover:underline cursor-pointer"
+            className="mt-1 text-xs font-semibold text-[var(--accent-blue)] underline-offset-2 hover:underline cursor-pointer whitespace-nowrap"
           >
             Líquido total: {formatBRL(summary.patrimonioLiquidoTotal)}
           </button>
@@ -337,7 +344,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
           </div>
 
           <p
-            className={`font-mono-nums text-2xl sm:text-[26px] font-bold ${
+            className={`font-mono-nums text-2xl sm:text-[26px] font-bold whitespace-nowrap ${
               overview.saldoAcumuladoAtePeriodo >= 0
                 ? 'text-[var(--semantic-income)]'
                 : 'text-[var(--semantic-expense)]'
@@ -348,11 +355,11 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
 
           <p className="font-mono-nums text-xs text-[var(--text-secondary)]">
             Histórico anterior:{' '}
-            <strong className="text-[var(--text-primary)]">
+            <strong className="text-[var(--text-primary)] whitespace-nowrap">
               {formatBRL(overview.saldoAcumuladoAnterior, true)}
             </strong>{' '}
             · Mês atual:{' '}
-            <strong className="text-[var(--text-primary)]">
+            <strong className="text-[var(--text-primary)] whitespace-nowrap">
               {formatBRL(overview.saldoMesAtual, true)}
             </strong>
           </p>
@@ -373,7 +380,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
           </div>
 
           <p
-            className={`font-mono-nums text-2xl sm:text-[26px] font-bold ${
+            className={`font-mono-nums text-2xl sm:text-[26px] font-bold whitespace-nowrap ${
               overview.despesasFuturasTotal > 0
                 ? 'text-[var(--semantic-expense)]'
                 : 'text-[var(--text-primary)]'
@@ -911,14 +918,14 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                       <span className="text-[var(--text-muted)]">Histórico</span>
                     )}
                   </td>
-                  <td className="py-2 px-3 text-right text-[var(--semantic-income)]">
+                  <td className="py-2 px-3 text-right text-[var(--semantic-income)] whitespace-nowrap">
                     {formatBRL(pt.receitas)}
                   </td>
-                  <td className="py-2 px-3 text-right text-[var(--semantic-expense)]">
+                  <td className="py-2 px-3 text-right text-[var(--semantic-expense)] whitespace-nowrap">
                     {formatBRL(pt.despesas)}
                   </td>
                   <td
-                    className={`py-2 px-3 text-right ${
+                    className={`py-2 px-3 text-right whitespace-nowrap ${
                       pt.saldoMes >= 0
                         ? 'text-[var(--semantic-income)]'
                         : 'text-[var(--semantic-expense)]'
@@ -927,7 +934,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                     {formatBRL(pt.saldoMes, true)}
                   </td>
                   <td
-                    className={`py-2 px-3 text-right font-bold ${
+                    className={`py-2 px-3 text-right font-bold whitespace-nowrap ${
                       pt.saldoAcumulado >= 0
                         ? 'text-[var(--accent-blue)]'
                         : 'text-[var(--semantic-expense)]'

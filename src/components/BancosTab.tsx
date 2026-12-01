@@ -2,6 +2,9 @@ import React, { useMemo, useState } from 'react';
 import { ArrowRightLeft, Building2, Plus, Trash2, TrendingUp, X } from 'lucide-react';
 import type {
   BankAccount,
+  BankAssetItem,
+  CreditCardConfig,
+  MarketRatesCache,
   PeriodSnapshot,
   Transaction,
   TransactionType,
@@ -10,6 +13,7 @@ import {
   computeBankHistory,
   computeBankMetrics,
   computeConsolidatedBanks,
+  computePeriodCreditCardInvoices,
 } from '../utils/calculations';
 import {
   formatBRL,
@@ -18,17 +22,50 @@ import {
   getPeriodKey,
   MONTH_ABBR,
 } from '../utils/format';
+import {
+  computeAssetValuation,
+  getAssetsForBank,
+  getBankFieldBucketForCategory,
+  roundCurrencyCents,
+  toIsoDateString,
+} from '../utils/investments';
+import { BankAssetsSection } from './BankAssetsSection';
 import { CurrencyInput } from './CurrencyInput';
+import { MarketRatesBanner } from './MarketRatesBanner';
 
 interface BancosTabProps {
   ano: number;
   mes: number;
   banks: BankAccount[];
+  assets: BankAssetItem[];
+  transactions?: Transaction[];
   periods: Record<string, PeriodSnapshot>;
   titulares: string[];
+  cartoes?: CreditCardConfig[];
+  marketCache: MarketRatesCache;
+  syncOrigin: 'network' | 'cache' | 'offline';
+  isSyncingMarket: boolean;
+  syncMessage: string | null;
+  onSyncMarketNow: () => void;
+  onUpdateMarketCache: (updater: (prev: MarketRatesCache) => MarketRatesCache) => void;
   onAddBank: (nome: string) => void;
   onUpdateBank: (id: string, patch: Partial<BankAccount>) => void;
   onDeleteBank: (id: string) => void;
+  onAddAsset: (
+    bank: BankAccount,
+    data: Omit<BankAssetItem, 'id' | 'bancoId' | 'bancoNome' | 'updatedAt'>,
+  ) => void;
+  onUpdateAsset: (
+    assetId: string,
+    patch: Partial<Omit<BankAssetItem, 'id' | 'bancoId' | 'bancoNome'>>,
+  ) => void;
+  onDeleteAsset: (assetId: string) => void;
+  onApplyAssetYield: (
+    asset: BankAssetItem,
+    newConfirmedValue: number,
+    yieldAmount: number,
+    alsoCreateControleIncome: boolean,
+  ) => void;
   onSyncToControle: (tx: Omit<Transaction, 'id'>) => void;
 }
 
@@ -36,11 +73,24 @@ export const BancosTab: React.FC<BancosTabProps> = ({
   ano,
   mes,
   banks,
+  assets,
+  transactions = [],
   periods,
   titulares,
+  cartoes = [],
+  marketCache,
+  syncOrigin,
+  isSyncingMarket,
+  syncMessage,
+  onSyncMarketNow,
+  onUpdateMarketCache,
   onAddBank,
   onUpdateBank,
   onDeleteBank,
+  onAddAsset,
+  onUpdateAsset,
+  onDeleteAsset,
+  onApplyAssetYield,
   onSyncToControle,
 }) => {
   const [newBankName, setNewBankName] = useState('');
@@ -51,8 +101,28 @@ export const BancosTab: React.FC<BancosTabProps> = ({
   const [syncObs, setSyncObs] = useState('');
   const [hoveredPeriodKey, setHoveredPeriodKey] = useState<string | null>(null);
 
-  const consolidated = useMemo(() => computeConsolidatedBanks(banks), [banks]);
-  const bankHistory = useMemo(() => computeBankHistory(periods), [periods]);
+  const ccInvoices = useMemo(
+    () => computePeriodCreditCardInvoices(transactions, banks, cartoes),
+    [transactions, banks, cartoes],
+  );
+  const consolidated = useMemo(
+    () => computeConsolidatedBanks(banks, transactions, cartoes),
+    [banks, transactions, cartoes],
+  );
+  const totalEstimatedPendingYield = useMemo(() => {
+    if (!assets || assets.length === 0) return 0;
+    const todayIso = toIsoDateString(new Date());
+    const sum = assets.reduce(
+      (acc, item) =>
+        acc + computeAssetValuation(item, marketCache, todayIso).rendimentoEstimado,
+      0,
+    );
+    return roundCurrencyCents(sum);
+  }, [assets, marketCache]);
+  const bankHistory = useMemo(
+    () => computeBankHistory(periods, cartoes, ano, mes),
+    [periods, cartoes, ano, mes],
+  );
   const activeKey = getPeriodKey(ano, mes);
   const activePoint =
     bankHistory.find((p) => p.periodoKey === (hoveredPeriodKey || activeKey)) ||
@@ -141,6 +211,16 @@ export const BancosTab: React.FC<BancosTabProps> = ({
         </form>
       </div>
 
+      {/* Taxas de Referência & Cache Offline */}
+      <MarketRatesBanner
+        marketCache={marketCache}
+        syncOrigin={syncOrigin}
+        isSyncing={isSyncingMarket}
+        syncMessage={syncMessage}
+        onSyncNow={onSyncMarketNow}
+        onUpdateMarketCache={onUpdateMarketCache}
+      />
+
       {/* Consolidado Geral */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="rounded-xl border-[1.5px] border-[var(--card-income-border)] bg-[var(--card-income-bg)] [box-shadow:var(--card-shadow)] p-5">
@@ -173,24 +253,41 @@ export const BancosTab: React.FC<BancosTabProps> = ({
           <span className="text-xs font-semibold text-[var(--semantic-expense)]">
             Faturas CC &amp; Dividendos do Mês
           </span>
-          <p className="mt-2 font-mono-nums text-2xl font-bold text-[var(--semantic-expense)]">
+          <p
+            data-testid="bancos-total-fatura-cc"
+            className="mt-2 font-mono-nums text-2xl font-bold text-[var(--semantic-expense)] whitespace-nowrap"
+          >
             -{formatBRL(consolidated.totalFaturaCC)}
           </p>
-          <p className="mt-1 font-mono-nums text-xs text-[var(--semantic-income)] font-semibold">
+          <p className="mt-1 font-mono-nums text-xs text-[var(--semantic-income)] font-semibold whitespace-nowrap">
             Dividendos recebidos: +{formatBRL(consolidated.totalDividendos)}
           </p>
+          {consolidated.totalAutoFaturaCC > 0 && (
+            <p className="mt-1 font-mono-nums text-[11px] text-[var(--text-muted)]">
+              Cartão no mês: {formatBRL(consolidated.totalAutoFaturaCC)}
+              {consolidated.unassignedFaturaCC > 0
+                ? ` (Sem banco: ${consolidated.unassignedCardNames.join(', ')} ${formatBRL(consolidated.unassignedFaturaCC)})`
+                : ''}
+            </p>
+          )}
         </div>
 
         <div className="rounded-xl border-[1.5px] border-[var(--card-gold-border)] bg-[var(--card-gold-bg)] [box-shadow:var(--card-shadow)] p-5">
           <span className="text-xs font-semibold text-[var(--accent-gold)]">
             Patrimônio Líquido Total
           </span>
-          <p className="mt-2 font-mono-nums text-2xl font-bold text-[var(--text-primary)]">
+          <p className="mt-2 font-mono-nums text-2xl font-bold text-[var(--text-primary)] whitespace-nowrap">
             {formatBRL(consolidated.patrimonioLiquidoTotal)}
           </p>
           <p className="mt-1 text-xs font-medium text-[var(--text-secondary)]">
             Liquidez + Investimentos − Faturas CC
           </p>
+          {assets.length > 0 && Math.abs(totalEstimatedPendingYield) >= 0.01 && (
+            <p className="mt-1 font-mono-nums text-[11px] font-semibold text-[var(--semantic-income)]">
+              Est. pendente ({assets.length} {assets.length === 1 ? 'item' : 'itens'}):{' '}
+              {formatBRL(totalEstimatedPendingYield, true)}
+            </p>
+          )}
         </div>
       </div>
 
@@ -413,7 +510,19 @@ export const BancosTab: React.FC<BancosTabProps> = ({
       ) : (
         <div className="space-y-4">
           {banks.map((bank) => {
-            const metrics = computeBankMetrics(bank);
+            const autoFaturaCC = ccInvoices.byBankId[bank.id] || 0;
+            const metrics = computeBankMetrics(bank, autoFaturaCC);
+            const bankAssets = getAssetsForBank(bank, assets);
+            const caixinhaCount = bankAssets.filter(
+              (a) => getBankFieldBucketForCategory(a.categoriaAtivo) === 'caixinhaCofrinho',
+            ).length;
+            const investCount = bankAssets.filter(
+              (a) => getBankFieldBucketForCategory(a.categoriaAtivo) === 'investimentos',
+            ).length;
+            const criptoCount = bankAssets.filter(
+              (a) => getBankFieldBucketForCategory(a.categoriaAtivo) === 'criptomoedas',
+            ).length;
+
             return (
               <div
                 key={bank.id}
@@ -443,7 +552,7 @@ export const BancosTab: React.FC<BancosTabProps> = ({
                         Subtotal Líquido
                       </span>
                       <span
-                        className={`font-mono-nums text-base font-bold ${
+                        className={`font-mono-nums text-base font-bold whitespace-nowrap ${
                           metrics.subtotalLiquido >= 0
                             ? 'text-[var(--semantic-income)]'
                             : 'text-[var(--semantic-expense)]'
@@ -519,11 +628,17 @@ export const BancosTab: React.FC<BancosTabProps> = ({
                     <CurrencyInput
                       id={`${bank.id}_caixinha`}
                       value={bank.caixinhaCofrinho}
+                      readOnly={caixinhaCount > 0}
                       onChange={(v) =>
                         onUpdateBank(bank.id, { caixinhaCofrinho: v })
                       }
                       className="w-full text-right text-[var(--semantic-income)]"
                     />
+                    {caixinhaCount > 0 && (
+                      <span className="mt-1 block text-right text-[10px] text-[var(--text-muted)]">
+                        Soma de {caixinhaCount} {caixinhaCount === 1 ? 'item' : 'itens'}
+                      </span>
+                    )}
                   </div>
 
                   <div>
@@ -536,9 +651,15 @@ export const BancosTab: React.FC<BancosTabProps> = ({
                     <CurrencyInput
                       id={`${bank.id}_invest`}
                       value={bank.investimentos}
+                      readOnly={investCount > 0}
                       onChange={(v) => onUpdateBank(bank.id, { investimentos: v })}
                       className="w-full text-right text-[var(--semantic-invest)]"
                     />
+                    {investCount > 0 && (
+                      <span className="mt-1 block text-right text-[10px] text-[var(--text-muted)]">
+                        Soma de {investCount} {investCount === 1 ? 'item' : 'itens'}
+                      </span>
+                    )}
                   </div>
 
                   <div>
@@ -551,9 +672,15 @@ export const BancosTab: React.FC<BancosTabProps> = ({
                     <CurrencyInput
                       id={`${bank.id}_cripto`}
                       value={bank.criptomoedas}
+                      readOnly={criptoCount > 0}
                       onChange={(v) => onUpdateBank(bank.id, { criptomoedas: v })}
                       className="w-full text-right text-[var(--semantic-invest)]"
                     />
+                    {criptoCount > 0 && (
+                      <span className="mt-1 block text-right text-[10px] text-[var(--text-muted)]">
+                        Soma de {criptoCount} {criptoCount === 1 ? 'item' : 'itens'}
+                      </span>
+                    )}
                   </div>
 
                   <div>
@@ -565,11 +692,39 @@ export const BancosTab: React.FC<BancosTabProps> = ({
                     </label>
                     <CurrencyInput
                       id={`${bank.id}_fatura`}
-                      allowNegative
-                      value={bank.faturaCC}
-                      onChange={(v) => onUpdateBank(bank.id, { faturaCC: v })}
+                      allowNegative={autoFaturaCC === 0}
+                      value={metrics.faturaDeduction}
+                      onChange={(v) =>
+                        onUpdateBank(bank.id, {
+                          faturaCC:
+                            autoFaturaCC > 0
+                              ? Math.round((v - autoFaturaCC) * 100) / 100
+                              : v,
+                        })
+                      }
                       className="w-full text-right text-[var(--semantic-expense)]"
                     />
+                    {autoFaturaCC > 0 && (
+                      <div className="mt-1 flex flex-wrap items-center justify-end gap-x-2 gap-y-0.5 text-[10px] font-mono-nums text-[var(--text-muted)]">
+                        <span className="whitespace-nowrap">
+                          Cartão: {formatBRL(autoFaturaCC)}
+                        </span>
+                        {Math.abs(bank.faturaCC || 0) >= 0.01 && (
+                          <>
+                            <span className="whitespace-nowrap">
+                              · Ajuste: {formatBRL(bank.faturaCC || 0, true)}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => onUpdateBank(bank.id, { faturaCC: 0 })}
+                              className="text-[var(--accent-blue)] hover:underline font-sans font-semibold cursor-pointer"
+                            >
+                              Restaurar
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   <div>
@@ -592,25 +747,36 @@ export const BancosTab: React.FC<BancosTabProps> = ({
 
                 {/* Per-Bank Automatic Subtotals Line */}
                 <div className="flex flex-wrap items-center gap-x-6 gap-y-2 pt-2 text-xs text-[var(--text-muted)] font-mono-nums">
-                  <span>
+                  <span className="whitespace-nowrap">
                     Liquidez disponível:{' '}
                     <strong className="text-[var(--text-primary)]">
                       {formatBRL(metrics.liquidez)}
                     </strong>
                   </span>
-                  <span>
+                  <span className="whitespace-nowrap">
                     Total Investido + Cripto:{' '}
                     <strong className="text-[var(--semantic-invest)]">
                       {formatBRL(metrics.investidoECripto)}
                     </strong>
                   </span>
-                  <span>
+                  <span className="whitespace-nowrap">
                     Fatura CC deduzida:{' '}
                     <strong className="text-[var(--semantic-expense)]">
                       -{formatBRL(metrics.faturaDeduction)}
                     </strong>
                   </span>
                 </div>
+
+                {/* Detailed Caixinhas & Investments Section */}
+                <BankAssetsSection
+                  bank={bank}
+                  assets={bankAssets}
+                  marketCache={marketCache}
+                  onAddAsset={onAddAsset}
+                  onUpdateAsset={onUpdateAsset}
+                  onDeleteAsset={onDeleteAsset}
+                  onApplyYield={onApplyAssetYield}
+                />
               </div>
             );
           })}

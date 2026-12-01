@@ -8,17 +8,21 @@ import {
   clampDayToMonth,
   clearStoreTransactions,
   collectAllPeriodTransactions,
+  computeAnnualBankInvestments,
   computeAnnualPivot,
   computeBankHistory,
   computeBankMetrics,
   computeConsolidatedBanks,
   computeCumulativeAndFutureOverview,
   computeDashboardSummary,
+  computePeriodCreditCardInvoices,
   deleteTransactionFromStore,
   filterTransactions,
   getDefaultFirstInstallmentStart,
+  getOrCreatePeriodSnapshot,
   normalizeAndMigrateStore,
   parseAndMergeImportedPayloads,
+  propagateBankChangesToUneditedPeriods,
   resetStoreForFreshStart,
   saveTransactionInStore,
   sortTransactionsByDate,
@@ -1346,11 +1350,301 @@ test('getTodayBRDate formats actual local device date without clamping day 29-31
   assert.equal(getDefaultDateForPeriod(2026, 2, 31), '28/02/2026');
 });
 
+test('computePeriodCreditCardInvoices auto-calculates CC expenses per bank, tracks unassigned cards, and sums manual adjustments', () => {
+  const banks: BankAccount[] = [
+    {
+      id: 'bank_nubank__2026-12',
+      nome: 'Nubank',
+      saldoConta: 5000,
+      descontoComprometido: 0,
+      caixinhaCofrinho: 1000,
+      investimentos: 10000,
+      criptomoedas: 0,
+      faturaCC: 0,
+      dividendosRecebidos: 0,
+    },
+    {
+      id: 'bank_inter__2026-12',
+      nome: 'Banco Inter',
+      saldoConta: 2000,
+      descontoComprometido: 0,
+      caixinhaCofrinho: 0,
+      investimentos: 5000,
+      criptomoedas: 0,
+      faturaCC: 50, // Manual adjustment (+R$ 50)
+      dividendosRecebidos: 0,
+    },
+  ];
 
+  const txs: Transaction[] = [
+    {
+      id: 'cc1',
+      data: '05/12/2026',
+      mes: 12,
+      ano: 2026,
+      tipo: 'DESPESA',
+      categoria: 'ALIMENTAÇÃO',
+      descricao: 'Supermercado',
+      valor: 450,
+      obs: '',
+      formaPagamento: 'CC',
+      cartaoId: 'cc_nubank',
+      cartaoNome: 'Nubank',
+      titular: 'ezequiel',
+    },
+    {
+      id: 'cc2',
+      data: '10/12/2026',
+      mes: 12,
+      ano: 2026,
+      tipo: 'DESPESA',
+      categoria: 'TRANSPORTE',
+      descricao: 'Uber',
+      valor: 150,
+      obs: 'Fatura via CC · Inter',
+      formaPagamento: 'CC · Inter',
+      titular: 'ezequiel',
+    },
+    {
+      id: 'cc3',
+      data: '12/12/2026',
+      mes: 12,
+      ano: 2026,
+      tipo: 'DESPESA',
+      categoria: 'LAZER',
+      descricao: 'Cinema',
+      valor: 80,
+      obs: '',
+      formaPagamento: 'CC',
+      cartaoNome: 'XP Visa Infinite',
+      titular: 'ezequiel',
+    },
+    {
+      // PIXD expense must NOT enter CC invoice
+      id: 'pix1',
+      data: '14/12/2026',
+      mes: 12,
+      ano: 2026,
+      tipo: 'DESPESA',
+      categoria: 'CASA',
+      descricao: 'Luz',
+      valor: 220,
+      obs: '',
+      formaPagamento: 'PIXD',
+      titular: 'ezequiel',
+    },
+  ];
 
+  const invoices = computePeriodCreditCardInvoices(txs, banks, DEFAULT_CREDIT_CARDS);
+  assert.equal(invoices.byBankId['bank_nubank__2026-12'], 450);
+  assert.equal(invoices.byBankId['bank_inter__2026-12'], 150);
+  assert.equal(invoices.unassignedTotal, 80);
+  assert.deepEqual(invoices.unassignedCardNames, ['XP Visa Infinite']);
+  assert.equal(invoices.totalAutoFaturaCC, 680);
 
+  const nubankMetrics = computeBankMetrics(
+    banks[0],
+    invoices.byBankId[banks[0].id],
+  );
+  assert.equal(nubankMetrics.autoFaturaCC, 450);
+  assert.equal(nubankMetrics.faturaDeduction, 450);
+  assert.equal(nubankMetrics.subtotalLiquido, 16000 - 450);
 
+  const interMetrics = computeBankMetrics(
+    banks[1],
+    invoices.byBankId[banks[1].id],
+  );
+  assert.equal(interMetrics.autoFaturaCC, 150);
+  assert.equal(interMetrics.faturaDeduction, 200); // 150 auto + 50 manual adjustment
+  assert.equal(interMetrics.subtotalLiquido, 7000 - 200);
 
+  const consolidated = computeConsolidatedBanks(banks, txs, DEFAULT_CREDIT_CARDS);
+  assert.equal(consolidated.totalAutoFaturaCC, 680);
+  assert.equal(consolidated.totalFaturaCC, 730); // 450 + 200 + 80 unassigned
+  assert.equal(consolidated.patrimonioLiquidoTotal, 23000 - 730);
 
+  const summary = computeDashboardSummary(txs, banks, 'Todos', DEFAULT_CREDIT_CARDS);
+  assert.equal(summary.patrimonioLiquidoTotal, 23000 - 730);
+});
 
+test('investments and bank balances carry forward across months, propagate to unedited future periods, and sustain historical & annual series', () => {
+  let store = createInitialFinanceStore();
+  store.activeAno = 2026;
+  store.activeMes = 11;
 
+  // First create a 2x CC installment starting Dec/2026 -> pre-creates 2026-12 & 2027-01 with 0 bank balances
+  const plan = buildInstallmentPlan({
+    data: '25/11/2026',
+    tipo: 'DESPESA',
+    categoria: 'CASA',
+    descricao: 'Móveis',
+    valor: 600,
+    obs: 'Parcelado',
+    formaPagamento: 'CC',
+    titular: 'ezequiel',
+    card: DEFAULT_CREDIT_CARDS[0], // Nubank
+    parcelas: 2,
+    valorModo: 'TOTAL',
+    primeiraParcelaOffset: 1,
+  });
+  store = addTransactionsBatchToStore(store, plan.items);
+  assert.ok(store.periods['2026-12']);
+  assert.ok(store.periods['2027-01']);
+
+  // Now edit NOV/2026 banks (setting Investimentos = R$ 15.000,00 and Saldo = R$ 2.000,00)
+  const novSnap = getOrCreatePeriodSnapshot(store, 2026, 11);
+  const editedNovBanks = novSnap.bancos.map((b, idx) =>
+    idx === 0
+      ? {
+          ...b,
+          saldoConta: 2000,
+          investimentos: 15000,
+          criptomoedas: 1000,
+          faturaCC: 300,
+          dividendosRecebidos: 120,
+        }
+      : b,
+  );
+  store = {
+    ...store,
+    periods: propagateBankChangesToUneditedPeriods(
+      {
+        ...store.periods,
+        '2026-11': {
+          ...novSnap,
+          bancos: editedNovBanks,
+          bancosManualmenteEditados: true,
+        },
+      },
+      '2026-11',
+    ),
+  };
+
+  // Switch to DEZ/2026 -> investments & permanent balances are inherited; monthly faturaCC/dividendos reset to 0 and CC auto-calculates!
+  const decSnap = getOrCreatePeriodSnapshot(store, 2026, 12);
+  assert.equal(decSnap.bancos[0].investimentos, 15000);
+  assert.equal(decSnap.bancos[0].criptomoedas, 1000);
+  assert.equal(decSnap.bancos[0].saldoConta, 2000);
+  assert.equal(decSnap.bancos[0].faturaCC, 0);
+  assert.equal(decSnap.bancos[0].dividendosRecebidos, 0);
+
+  // Deterministic bank IDs guarantee consecutive getOrCreatePeriodSnapshot calls match
+  const decSnapAgain = getOrCreatePeriodSnapshot(store, 2026, 12);
+  assert.deepEqual(
+    decSnap.bancos.map((b) => b.id),
+    decSnapAgain.bancos.map((b) => b.id),
+  );
+
+  // Manually edit 2027-01 to 18000, then update 2026-11 to 15500 -> 2026-12 updates to 15500 while manual 2027-01 stays 18000
+  const jan27Snap = getOrCreatePeriodSnapshot(store, 2027, 1);
+  store.periods['2027-01'] = {
+    ...jan27Snap,
+    bancos: jan27Snap.bancos.map((b, i) => (i === 0 ? { ...b, investimentos: 18000 } : b)),
+    bancosManualmenteEditados: true,
+  };
+  store.periods['2026-11'] = {
+    ...store.periods['2026-11'],
+    bancos: store.periods['2026-11'].bancos.map((b, i) =>
+      i === 0 ? { ...b, investimentos: 15500 } : b,
+    ),
+  };
+  store.periods = propagateBankChangesToUneditedPeriods(store.periods, '2026-11');
+  assert.equal(store.periods['2026-12'].bancos[0].investimentos, 15500);
+  assert.equal(store.periods['2027-01'].bancos[0].investimentos, 18000);
+
+  // Historical chart includes continuous equity & auto-deducts 2026-12 CC installment (R$ 300)
+  const history = computeBankHistory(store.periods, store.cartoes, 2026, 12);
+  const novPt = history.find((h) => h.periodoKey === '2026-11')!;
+  const decPt = history.find((h) => h.periodoKey === '2026-12')!;
+  const janPt = history.find((h) => h.periodoKey === '2027-01')!;
+  assert.equal(novPt.patrimonioInvestido, 16500);
+  assert.equal(decPt.patrimonioInvestido, 16500);
+  assert.equal(decPt.patrimonioLiquido, 2000 + 16500 - 300); // 18200
+  assert.equal(janPt.patrimonioInvestido, 19000);
+
+  // Annual investments row maintains R$ 16.500 in NOV and DEZ 2026 (no drop to 0)
+  const annual2026 = computeAnnualBankInvestments(store.periods, 2026, 2026, 12);
+  assert.equal(annual2026.hasData, true);
+  assert.equal(annual2026.months[10], 16500); // NOV
+  assert.equal(annual2026.months[11], 16500); // DEZ
+  assert.equal(annual2026.latestValue, 16500);
+
+  // Annual 2027 starts with 19000 in JAN
+  const annual2027 = computeAnnualBankInvestments(store.periods, 2027, 2027, 1);
+  assert.equal(annual2027.months[0], 19000);
+});
+
+test('detailed bank assets (ativos) reconcile into bank buckets, carry forward across months, and deduplicate on full backup import', () => {
+  let store = createInitialFinanceStore();
+  store.activeAno = 2026;
+  store.activeMes = 11;
+  const novSnap = getOrCreatePeriodSnapshot(store, 2026, 11);
+  const nubank = novSnap.bancos[0];
+
+  const asset1 = {
+    id: 'uuid-caixinha-1',
+    updatedAt: '2026-11-15T10:00:00.000Z',
+    nome: 'Caixinha Emergência',
+    bancoId: nubank.id,
+    bancoNome: nubank.nome,
+    categoriaAtivo: 'caixinha' as const,
+    valorBase: 6500,
+    percentualCdi: 100,
+    dataBase: '2026-11-02',
+  };
+
+  store = {
+    ...store,
+    periods: {
+      ...store.periods,
+      '2026-11': {
+        ...novSnap,
+        bancos: novSnap.bancos.map((b) =>
+          b.id === nubank.id ? { ...b, caixinhaCofrinho: 6500 } : b,
+        ),
+        ativos: [asset1],
+        bancosManualmenteEditados: true,
+      },
+    },
+  };
+
+  // Advancing to DEZ/2026 inherits ativo & re-links bancoId to DEZ Nubank ID
+  const decSnap = getOrCreatePeriodSnapshot(store, 2026, 12);
+  assert.equal(decSnap.ativos?.length, 1);
+  assert.equal(decSnap.ativos?.[0].id, 'uuid-caixinha-1');
+  assert.equal(decSnap.ativos?.[0].bancoId, decSnap.bancos[0].id);
+  assert.equal(decSnap.bancos[0].caixinhaCofrinho, 6500);
+
+  // Full backup export includes ativos and marketCache
+  const fullPayload = buildFullBackupExportPayload(store);
+  assert.equal(fullPayload.periods['2026-11'].ativos?.length, 1);
+  assert.ok(fullPayload.marketCache);
+
+  // Re-importing same backup + a newer update from mobile merges without duplicates
+  const mobileNewer = {
+    ...fullPayload,
+    periods: {
+      ...fullPayload.periods,
+      '2026-11': {
+        ...fullPayload.periods['2026-11'],
+        ativos: [
+          {
+            ...asset1,
+            valorBase: 6550,
+            updatedAt: '2026-11-30T12:00:00.000Z',
+          },
+        ],
+      },
+    },
+  };
+
+  const merged = parseAndMergeImportedPayloads(store, [
+    { name: 'backup_pc.json', content: JSON.stringify(fullPayload) },
+    { name: 'backup_celular.json', content: JSON.stringify(mobileNewer) },
+  ]);
+
+  assert.equal(merged.errors.length, 0);
+  assert.equal(merged.nextStore.periods['2026-11'].ativos?.length, 1);
+  assert.equal(merged.nextStore.periods['2026-11'].ativos?.[0].valorBase, 6550);
+  assert.equal(merged.nextStore.periods['2026-11'].bancos[0].caixinhaCofrinho, 6550);
+});

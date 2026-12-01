@@ -50,6 +50,51 @@ export interface CategoryConfig {
   subcategorias: string[];
 }
 
+export type AssetCategory =
+  | 'caixinha'
+  | 'renda_fixa_cdi'
+  | 'renda_fixa_prefixada'
+  | 'bolsa'
+  | 'cripto'
+  | 'manual';
+
+export interface BankAssetItem {
+  id: string;
+  updatedAt?: string;
+  nome: string;
+  bancoId: string;
+  bancoNome: string;
+  categoriaAtivo: AssetCategory;
+  valorBase: number;
+  percentualCdi: number;
+  taxaAnualManual?: number;
+  ticker?: string;
+  quantidade?: number;
+  dataBase: string; // YYYY-MM-DD
+  ultimoRendimentoAplicadoEm?: string;
+}
+
+export interface CachedQuoteEntry {
+  ticker: string;
+  priceBRL: number;
+  currency?: string;
+  source: 'network' | 'manual' | 'cache';
+  updatedAt: string; // ISO timestamp
+  name?: string;
+}
+
+export interface MarketRatesCache {
+  cdiAnual: number;
+  selicAnual: number;
+  cdiManualOverride?: number | null;
+  source: 'brasilapi' | 'bcb' | 'manual' | 'default';
+  updatedAt: string; // ISO timestamp
+  lastAttemptAt?: string;
+  lastError?: string;
+  feriadosNacionaisCustom?: string[]; // YYYY-MM-DD
+  quotes: Record<string, CachedQuoteEntry>;
+}
+
 export interface PeriodGoals {
   metaReceita?: number;
   tetoDespesa?: number;
@@ -62,6 +107,8 @@ export interface PeriodSnapshot {
   mes: number;
   lancamentos: Transaction[];
   bancos: BankAccount[];
+  ativos?: BankAssetItem[];
+  bancosManualmenteEditados?: boolean;
   metas: PeriodGoals;
 }
 
@@ -74,6 +121,7 @@ export interface FinanceStore {
   titulares: string[];
   formasPagamento: string[];
   cartoes: CreditCardConfig[];
+  marketCache?: MarketRatesCache;
 }
 
 export interface PeriodExportPayload {
@@ -85,9 +133,11 @@ export interface PeriodExportPayload {
   exportadoEm: string; // ISO timestamp (compat)
   transacoes: Transaction[];
   bancos: BankAccount[];
+  ativos?: BankAssetItem[];
   categorias: CategoryConfig[];
   cartoes?: CreditCardConfig[];
   metas?: PeriodGoals;
+  marketCache?: MarketRatesCache;
 }
 
 export interface FullBackupExportPayload {
@@ -103,4 +153,5 @@ export interface FullBackupExportPayload {
   titulares: string[];
   formasPagamento: string[];
   cartoes: CreditCardConfig[];
+  marketCache?: MarketRatesCache;
 }

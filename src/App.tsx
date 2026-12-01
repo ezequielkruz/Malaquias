@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, AlertCircle, X } from 'lucide-react';
 import type {
   BankAccount,
+  BankAssetItem,
   CreditCardConfig,
   FinanceStore,
+  MarketRatesCache,
   TabId,
   Transaction,
   TransactionType,
@@ -16,16 +18,31 @@ import {
   deleteTransactionFromStore,
   getOrCreatePeriodSnapshot,
   parseAndMergeImportedPayloads,
+  propagateBankChangesToUneditedPeriods,
   resetStoreForFreshStart,
   saveTransactionInStore,
 } from './utils/calculations';
 import {
+  formatBRL,
   formatExportFilename,
   formatFullBackupFilename,
   formatPeriodLabel,
   generateId,
   getPeriodKey,
+  getTodayBRDate,
 } from './utils/format';
+import {
+  createUniqueUuid,
+  getBankFieldBucketForCategory,
+  reconcileBanksWithAssets,
+  roundCurrencyCents,
+  toIsoDateString,
+} from './utils/investments';
+import {
+  createDefaultMarketRatesCache,
+  sanitizeMarketRatesCache,
+  syncMarketRatesAndQuotes,
+} from './utils/marketSync';
 import { loadFinanceStore, saveFinanceStore } from './utils/storage';
 import {
   applyThemeToDocument,
@@ -56,6 +73,12 @@ export default function App() {
   const [autoStartVoice, setAutoStartVoice] = useState(false);
   const [isResetModalOpen, setIsResetModalOpen] = useState(false);
   const [notice, setNotice] = useState<NoticeBanner | null>(null);
+  const [isSyncingMarket, setIsSyncingMarket] = useState(false);
+  const [syncOrigin, setSyncOrigin] = useState<'network' | 'cache' | 'offline'>(() =>
+    typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'cache',
+  );
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  const didAutoSyncOnMountRef = useRef(false);
 
   useEffect(() => {
     saveFinanceStore(store);
@@ -70,6 +93,78 @@ export default function App() {
     () => getOrCreatePeriodSnapshot(store, store.activeAno, store.activeMes),
     [store],
   );
+
+  const marketCache = useMemo(
+    () => store.marketCache || createDefaultMarketRatesCache(),
+    [store.marketCache],
+  );
+
+  const marketCacheRef = useRef(marketCache);
+  marketCacheRef.current = marketCache;
+
+  const activeAtivosRef = useRef(activePeriod.ativos || []);
+  activeAtivosRef.current = activePeriod.ativos || [];
+
+  const isSyncingRef = useRef(false);
+
+  const runMarketSync = useCallback(async (force: boolean) => {
+    if (isSyncingRef.current) return;
+    isSyncingRef.current = true;
+    setIsSyncingMarket(true);
+    try {
+      const currentCache = marketCacheRef.current;
+      const result = await syncMarketRatesAndQuotes(
+        currentCache,
+        activeAtivosRef.current,
+        { force },
+      );
+      setSyncOrigin(result.origin);
+      setSyncMessage(result.message);
+      if (
+        result.origin === 'network' ||
+        result.updatedRates ||
+        result.updatedTickers.length > 0 ||
+        result.cache.lastError !== currentCache.lastError
+      ) {
+        setStore((prev) => ({
+          ...prev,
+          marketCache: result.cache,
+        }));
+      }
+    } finally {
+      isSyncingRef.current = false;
+      setIsSyncingMarket(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const handleOnline = () => {
+      setSyncOrigin((prev) => (prev === 'offline' ? 'cache' : prev));
+    };
+    const handleOffline = () => {
+      setSyncOrigin('offline');
+      setSyncMessage('Sem conexão: usando taxas e cotações em cache local.');
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!didAutoSyncOnMountRef.current) {
+      didAutoSyncOnMountRef.current = true;
+      void runMarketSync(false);
+    }
+  }, [runMarketSync]);
+
+  useEffect(() => {
+    if (activeTab === 'bancos') {
+      void runMarketSync(false);
+    }
+  }, [activeTab, runMarketSync]);
 
   const totalTransactionsCount = useMemo(
     () =>
@@ -165,15 +260,20 @@ export default function App() {
         faturaCC: 0,
         dividendosRecebidos: 0,
       };
-      return {
-        ...prev,
-        periods: {
+      const updatedPeriods = propagateBankChangesToUneditedPeriods(
+        {
           ...prev.periods,
           [key]: {
             ...snap,
             bancos: [...snap.bancos, newBank],
+            bancosManualmenteEditados: true,
           },
         },
+        key,
+      );
+      return {
+        ...prev,
+        periods: updatedPeriods,
       };
     });
   };
@@ -183,17 +283,29 @@ export default function App() {
     const nowIso = new Date().toISOString();
     setStore((prev) => {
       const snap = getOrCreatePeriodSnapshot(prev, prev.activeAno, prev.activeMes);
-      return {
-        ...prev,
-        periods: {
+      const nextBanks = snap.bancos.map((b) =>
+        b.id === id ? { ...b, ...patch, updatedAt: nowIso } : b,
+      );
+      const nextAtivos = (snap.ativos || []).map((asset) =>
+        patch.nome !== undefined && asset.bancoId === id
+          ? { ...asset, bancoNome: patch.nome, updatedAt: nowIso }
+          : asset,
+      );
+      const updatedPeriods = propagateBankChangesToUneditedPeriods(
+        {
           ...prev.periods,
           [key]: {
             ...snap,
-            bancos: snap.bancos.map((b) =>
-              b.id === id ? { ...b, ...patch, updatedAt: nowIso } : b,
-            ),
+            bancos: nextBanks,
+            ativos: nextAtivos,
+            bancosManualmenteEditados: true,
           },
         },
+        key,
+      );
+      return {
+        ...prev,
+        periods: updatedPeriods,
       };
     });
   };
@@ -202,15 +314,224 @@ export default function App() {
     const key = getPeriodKey(store.activeAno, store.activeMes);
     setStore((prev) => {
       const snap = getOrCreatePeriodSnapshot(prev, prev.activeAno, prev.activeMes);
-      return {
-        ...prev,
-        periods: {
+      const updatedPeriods = propagateBankChangesToUneditedPeriods(
+        {
           ...prev.periods,
           [key]: {
             ...snap,
             bancos: snap.bancos.filter((b) => b.id !== id),
+            ativos: (snap.ativos || []).filter((a) => a.bancoId !== id),
+            bancosManualmenteEditados: true,
           },
         },
+        key,
+      );
+      return {
+        ...prev,
+        periods: updatedPeriods,
+      };
+    });
+  };
+
+  // Detailed Caixinhas & Investments CRUD (per bank, synced with bank totals + future periods)
+  const handleAddBankAsset = (
+    bank: BankAccount,
+    data: Omit<BankAssetItem, 'id' | 'bancoId' | 'bancoNome' | 'updatedAt'>,
+  ) => {
+    const key = getPeriodKey(store.activeAno, store.activeMes);
+    const nowIso = new Date().toISOString();
+    const newAsset: BankAssetItem = {
+      ...data,
+      id: createUniqueUuid('asset'),
+      updatedAt: nowIso,
+      bancoId: bank.id,
+      bancoNome: bank.nome,
+    };
+
+    setStore((prev) => {
+      const snap = getOrCreatePeriodSnapshot(prev, prev.activeAno, prev.activeMes);
+      const nextAtivos = [...(snap.ativos || []), newAsset];
+      const nextBancos = reconcileBanksWithAssets(snap.bancos, nextAtivos);
+      const updatedPeriods = propagateBankChangesToUneditedPeriods(
+        {
+          ...prev.periods,
+          [key]: {
+            ...snap,
+            bancos: nextBancos,
+            ativos: nextAtivos,
+            bancosManualmenteEditados: true,
+          },
+        },
+        key,
+      );
+      return {
+        ...prev,
+        periods: updatedPeriods,
+      };
+    });
+
+    if (newAsset.ticker) {
+      void syncMarketRatesAndQuotes(marketCache, [...(activePeriod.ativos || []), newAsset], {
+        force: true,
+      }).then((result) => {
+        setSyncOrigin(result.origin);
+        setSyncMessage(result.message);
+        setStore((prev) => ({ ...prev, marketCache: result.cache }));
+      });
+    }
+  };
+
+  const handleUpdateBankAsset = (
+    assetId: string,
+    patch: Partial<Omit<BankAssetItem, 'id' | 'bancoId' | 'bancoNome'>>,
+  ) => {
+    const key = getPeriodKey(store.activeAno, store.activeMes);
+    const nowIso = new Date().toISOString();
+    setStore((prev) => {
+      const snap = getOrCreatePeriodSnapshot(prev, prev.activeAno, prev.activeMes);
+      const existing = (snap.ativos || []).find((a) => a.id === assetId);
+      const nextAtivos = (snap.ativos || []).map((a) =>
+        a.id === assetId ? { ...a, ...patch, updatedAt: nowIso } : a,
+      );
+      const affected = new Set<string>();
+      if (existing) {
+        affected.add(`${existing.bancoId}::${getBankFieldBucketForCategory(existing.categoriaAtivo)}`);
+      }
+      const nextBancos = reconcileBanksWithAssets(snap.bancos, nextAtivos, {
+        zeroEmptyBucketsForAffectedBanks: affected,
+      });
+      const updatedPeriods = propagateBankChangesToUneditedPeriods(
+        {
+          ...prev.periods,
+          [key]: {
+            ...snap,
+            bancos: nextBancos,
+            ativos: nextAtivos,
+            bancosManualmenteEditados: true,
+          },
+        },
+        key,
+      );
+      return {
+        ...prev,
+        periods: updatedPeriods,
+      };
+    });
+  };
+
+  const handleDeleteBankAsset = (assetId: string) => {
+    const key = getPeriodKey(store.activeAno, store.activeMes);
+    setStore((prev) => {
+      const snap = getOrCreatePeriodSnapshot(prev, prev.activeAno, prev.activeMes);
+      const target = (snap.ativos || []).find((a) => a.id === assetId);
+      const nextAtivos = (snap.ativos || []).filter((a) => a.id !== assetId);
+      const affected = new Set<string>();
+      if (target) {
+        affected.add(`${target.bancoId}::${getBankFieldBucketForCategory(target.categoriaAtivo)}`);
+      }
+      const nextBancos = reconcileBanksWithAssets(snap.bancos, nextAtivos, {
+        zeroEmptyBucketsForAffectedBanks: affected,
+      });
+      const updatedPeriods = propagateBankChangesToUneditedPeriods(
+        {
+          ...prev.periods,
+          [key]: {
+            ...snap,
+            bancos: nextBancos,
+            ativos: nextAtivos,
+            bancosManualmenteEditados: true,
+          },
+        },
+        key,
+      );
+      return {
+        ...prev,
+        periods: updatedPeriods,
+      };
+    });
+  };
+
+  const handleApplyAssetYield = (
+    asset: BankAssetItem,
+    newConfirmedValue: number,
+    yieldAmount: number,
+    alsoCreateControleIncome: boolean,
+  ) => {
+    const key = getPeriodKey(store.activeAno, store.activeMes);
+    const nowIso = new Date().toISOString();
+    const todayIso = toIsoDateString(new Date());
+    const cleanNewValue = Math.max(0, roundCurrencyCents(newConfirmedValue));
+    const cleanYield = roundCurrencyCents(yieldAmount);
+
+    setStore((prev) => {
+      const snap = getOrCreatePeriodSnapshot(prev, prev.activeAno, prev.activeMes);
+      const nextAtivos = (snap.ativos || []).map((a) =>
+        a.id === asset.id
+          ? {
+              ...a,
+              valorBase: cleanNewValue,
+              dataBase: todayIso,
+              ultimoRendimentoAplicadoEm: nowIso,
+              updatedAt: nowIso,
+            }
+          : a,
+      );
+      const nextBancos = reconcileBanksWithAssets(snap.bancos, nextAtivos);
+      const updatedPeriods = propagateBankChangesToUneditedPeriods(
+        {
+          ...prev.periods,
+          [key]: {
+            ...snap,
+            bancos: nextBancos,
+            ativos: nextAtivos,
+            bancosManualmenteEditados: true,
+          },
+        },
+        key,
+      );
+
+      let nextStore: FinanceStore = {
+        ...prev,
+        periods: updatedPeriods,
+      };
+
+      if (alsoCreateControleIncome && cleanYield > 0) {
+        const txDate = getTodayBRDate(new Date());
+        nextStore = saveTransactionInStore(nextStore, {
+          data: txDate,
+          mes: prev.activeMes,
+          ano: prev.activeAno,
+          tipo: 'RECEITA',
+          categoria: 'RECEITAS',
+          descricao: 'Investimentos',
+          valor: cleanYield,
+          obs: `Rendimento aplicado · ${asset.nome} (${asset.bancoNome})`,
+          formaPagamento: 'PIXR',
+          titular: prev.titulares[0] || 'ezequiel',
+        }).nextStore;
+      }
+
+      return nextStore;
+    });
+
+    setNotice({
+      kind: 'success',
+      message:
+        alsoCreateControleIncome && cleanYield > 0
+          ? `Rendimento de ${formatBRL(cleanYield)} aplicado em "${asset.nome}" e lançado como + Receita no Controle.`
+          : `Valor confirmado de "${asset.nome}" atualizado para ${formatBRL(cleanNewValue)}.`,
+    });
+  };
+
+  const handleUpdateMarketCache = (
+    updater: (prev: MarketRatesCache) => MarketRatesCache,
+  ) => {
+    setStore((prev) => {
+      const current = prev.marketCache || createDefaultMarketRatesCache();
+      const next = sanitizeMarketRatesCache(updater(current));
+      return {
+        ...prev,
+        marketCache: next,
       };
     });
   };
@@ -384,6 +705,7 @@ export default function App() {
       activePeriod,
       store.categorias,
       store.cartoes || [],
+      store.marketCache,
     );
     const filename = formatExportFilename(store.activeAno, store.activeMes);
     triggerJsonDownload(payload, filename);
@@ -531,6 +853,7 @@ export default function App() {
             banks={activePeriod.bancos}
             periods={store.periods}
             titulares={store.titulares}
+            cartoes={store.cartoes || []}
             theme={theme}
             onOpenNewTransaction={() => setIsTxModalOpen(true)}
             onNavigateToBancos={() => setActiveTab('bancos')}
@@ -558,11 +881,26 @@ export default function App() {
             ano={store.activeAno}
             mes={store.activeMes}
             banks={activePeriod.bancos}
+            assets={activePeriod.ativos || []}
+            transactions={activePeriod.lancamentos}
             periods={store.periods}
             titulares={store.titulares}
+            cartoes={store.cartoes || []}
+            marketCache={marketCache}
+            syncOrigin={syncOrigin}
+            isSyncingMarket={isSyncingMarket}
+            syncMessage={syncMessage}
+            onSyncMarketNow={() => {
+              void runMarketSync(true);
+            }}
+            onUpdateMarketCache={handleUpdateMarketCache}
             onAddBank={handleAddBank}
             onUpdateBank={handleUpdateBank}
             onDeleteBank={handleDeleteBank}
+            onAddAsset={handleAddBankAsset}
+            onUpdateAsset={handleUpdateBankAsset}
+            onDeleteAsset={handleDeleteBankAsset}
+            onApplyAssetYield={handleApplyAssetYield}
             onSyncToControle={(tx) => handleSaveTransaction(tx)}
           />
         )}
@@ -570,6 +908,8 @@ export default function App() {
         {activeTab === 'anual' && (
           <OrcamentoAnualTab
             ano={store.activeAno}
+            activeAno={store.activeAno}
+            activeMes={store.activeMes}
             periods={store.periods}
             categories={store.categorias}
           />

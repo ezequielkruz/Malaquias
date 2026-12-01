@@ -1,17 +1,31 @@
-import React, { useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { CalendarRange, ChevronDown, ChevronRight } from 'lucide-react';
 import type { CategoryConfig, PeriodSnapshot } from '../types/finance';
-import { computeAnnualPivot } from '../utils/calculations';
+import {
+  ANNUAL_MONTH_RANGES,
+  getAnnualMonthRangeConfig,
+  getLatestInvestmentForIndices,
+  sumMonthsForIndices,
+  type AnnualMonthRangeId,
+} from '../utils/annualRange';
+import {
+  computeAnnualBankInvestments,
+  computeAnnualPivot,
+} from '../utils/calculations';
 import { formatBRL, MONTH_ABBR } from '../utils/format';
 
 interface OrcamentoAnualTabProps {
   ano: number;
+  activeAno?: number;
+  activeMes?: number;
   periods: Record<string, PeriodSnapshot>;
   categories: CategoryConfig[];
 }
 
 export const OrcamentoAnualTab: React.FC<OrcamentoAnualTabProps> = ({
   ano,
+  activeAno,
+  activeMes,
   periods,
   categories,
 }) => {
@@ -19,6 +33,31 @@ export const OrcamentoAnualTab: React.FC<OrcamentoAnualTabProps> = ({
     () => computeAnnualPivot(periods, categories, ano),
     [periods, categories, ano],
   );
+  const bankInvestments = useMemo(
+    () => computeAnnualBankInvestments(periods, ano, activeAno, activeMes),
+    [periods, ano, activeAno, activeMes],
+  );
+
+  // Month range slice state (defaults to 'recent' OUT–DEZ to avoid horizontal overflow on desktop)
+  const [monthRange, setMonthRange] = useState<AnnualMonthRangeId>('recent');
+  const tableScrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (tableScrollRef.current) {
+      tableScrollRef.current.scrollLeft = 0;
+    }
+  }, [monthRange]);
+
+  const rangeConfig = useMemo(
+    () => getAnnualMonthRangeConfig(monthRange),
+    [monthRange],
+  );
+  const visibleMonthIndices = rangeConfig.monthIndices;
+  const visibleIndexSet = useMemo(
+    () => new Set<number>(visibleMonthIndices),
+    [visibleMonthIndices],
+  );
+  const isFullYear = monthRange === 'all';
 
   // Expanded groups state
   const [expandedReceitasSection, setExpandedReceitasSection] = useState(true);
@@ -35,7 +74,7 @@ export const OrcamentoAnualTab: React.FC<OrcamentoAnualTabProps> = ({
     setExpandedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  // Determine chart series based on selected row
+  // Determine chart series based on selected row (keeps full 12-month view)
   const chartData = useMemo(() => {
     if (selectedChartKey === 'TOTAL_RECEITAS') {
       return {
@@ -43,6 +82,7 @@ export const OrcamentoAnualTab: React.FC<OrcamentoAnualTabProps> = ({
         color: 'bg-[var(--semantic-income)]',
         months: pivot.totalReceitasMonths,
         total: pivot.totalReceitasAno,
+        isSnapshot: false,
       };
     }
     if (selectedChartKey === 'TOTAL_DESPESAS') {
@@ -51,6 +91,7 @@ export const OrcamentoAnualTab: React.FC<OrcamentoAnualTabProps> = ({
         color: 'bg-[var(--semantic-expense)]',
         months: pivot.totalDespesasMonths,
         total: pivot.totalDespesasAno,
+        isSnapshot: false,
       };
     }
     if (selectedChartKey === 'SALDO') {
@@ -59,6 +100,16 @@ export const OrcamentoAnualTab: React.FC<OrcamentoAnualTabProps> = ({
         color: 'bg-[var(--accent-secondary)]',
         months: pivot.saldoMonths,
         total: pivot.saldoAno,
+        isSnapshot: false,
+      };
+    }
+    if (selectedChartKey === 'PATRIMONIO_INVESTIDO') {
+      return {
+        label: 'Patrimônio Investido (Bancos + Cripto)',
+        color: 'bg-[var(--accent-blue)]',
+        months: bankInvestments.months.map((v) => v ?? 0),
+        total: bankInvestments.latestValue ?? 0,
+        isSnapshot: true,
       };
     }
 
@@ -71,6 +122,7 @@ export const OrcamentoAnualTab: React.FC<OrcamentoAnualTabProps> = ({
         color: 'bg-[var(--semantic-income)]',
         months: foundRec.months,
         total: foundRec.total,
+        isSnapshot: false,
       };
     }
 
@@ -83,6 +135,7 @@ export const OrcamentoAnualTab: React.FC<OrcamentoAnualTabProps> = ({
         color: 'bg-[var(--semantic-invest)]',
         months: foundDesp.months,
         total: foundDesp.total,
+        isSnapshot: false,
       };
     }
 
@@ -91,13 +144,80 @@ export const OrcamentoAnualTab: React.FC<OrcamentoAnualTabProps> = ({
       color: 'bg-[var(--semantic-expense)]',
       months: pivot.totalDespesasMonths,
       total: pivot.totalDespesasAno,
+      isSnapshot: false,
     };
-  }, [pivot, selectedChartKey]);
+  }, [pivot, bankInvestments, selectedChartKey]);
 
   const maxChartVal = Math.max(
     ...chartData.months.map((v) => Math.abs(v)),
     1,
   );
+
+  // Slice-aware pivot totals for the table's TOTAL column
+  const sliceReceitasTotal = useMemo(
+    () =>
+      isFullYear
+        ? pivot.totalReceitasAno
+        : sumMonthsForIndices(pivot.totalReceitasMonths, visibleMonthIndices),
+    [isFullYear, pivot.totalReceitasAno, pivot.totalReceitasMonths, visibleMonthIndices],
+  );
+
+  const sliceDespesasTotal = useMemo(
+    () =>
+      isFullYear
+        ? pivot.totalDespesasAno
+        : sumMonthsForIndices(pivot.totalDespesasMonths, visibleMonthIndices),
+    [isFullYear, pivot.totalDespesasAno, pivot.totalDespesasMonths, visibleMonthIndices],
+  );
+
+  const sliceSaldoTotal = useMemo(
+    () =>
+      isFullYear
+        ? pivot.saldoAno
+        : sumMonthsForIndices(pivot.saldoMonths, visibleMonthIndices),
+    [isFullYear, pivot.saldoAno, pivot.saldoMonths, visibleMonthIndices],
+  );
+
+  const sliceBankInvestmentLatest = useMemo(
+    () =>
+      isFullYear
+        ? bankInvestments.latestValue
+        : getLatestInvestmentForIndices(bankInvestments.months, visibleMonthIndices),
+    [isFullYear, bankInvestments.latestValue, bankInvestments.months, visibleMonthIndices],
+  );
+
+  // Responsive column sizing tuned per range so tables never overflow unnecessarily
+  const tableMinWidthClass =
+    monthRange === 'all'
+      ? 'min-w-[1160px]'
+      : monthRange === 'h1' || monthRange === 'h2'
+        ? 'min-w-[740px]'
+        : 'min-w-[490px]';
+
+  const monthHeaderPaddingClass =
+    monthRange === 'all'
+      ? 'py-3 px-2 min-w-[76px]'
+      : monthRange === 'h1' || monthRange === 'h2'
+        ? 'py-3 px-2.5 sm:px-3 min-w-[88px]'
+        : 'py-3 px-2.5 sm:px-4 min-w-[92px] sm:min-w-[104px]';
+
+  const monthCellPaddingClass =
+    monthRange === 'all'
+      ? 'px-2'
+      : monthRange === 'h1' || monthRange === 'h2'
+        ? 'px-2.5 sm:px-3'
+        : 'px-2.5 sm:px-4';
+
+  const totalColumnClass =
+    monthRange === 'all'
+      ? 'px-3 min-w-[104px]'
+      : 'px-3 sm:px-4 min-w-[112px] sm:min-w-[120px]';
+
+  const stickyColumnBaseClass =
+    'sticky left-0 border-r-2 border-[var(--border-subtle)] shadow-[3px_0_8px_-5px_rgba(0,0,0,0.28)]';
+
+  const stickyWidthClass =
+    'w-36 min-w-[144px] max-w-[156px] sm:w-56 sm:min-w-[215px] sm:max-w-[235px]';
 
   return (
     <section aria-label="Orçamento Anual" className="space-y-6">
@@ -145,6 +265,17 @@ export const OrcamentoAnualTab: React.FC<OrcamentoAnualTabProps> = ({
           >
             Gráfico: Saldo
           </button>
+          <button
+            type="button"
+            onClick={() => setSelectedChartKey('PATRIMONIO_INVESTIDO')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold border-[1.5px] transition-colors cursor-pointer ${
+              selectedChartKey === 'PATRIMONIO_INVESTIDO'
+                ? 'bg-[var(--card-blue-bg)] border-[var(--card-blue-border)] text-[var(--accent-blue)]'
+                : 'bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]'
+            }`}
+          >
+            Gráfico: Investido
+          </button>
         </div>
       </div>
 
@@ -156,11 +287,12 @@ export const OrcamentoAnualTab: React.FC<OrcamentoAnualTabProps> = ({
               Evolução Mensal: {chartData.label}
             </h2>
             <p className="text-xs text-[var(--text-muted)]">
-              Clique em qualquer categoria na matriz abaixo para inspecionar sua evolução mensal
+              Clique em qualquer categoria na matriz abaixo para inspecionar sua evolução mensal (JAN–DEZ)
             </p>
           </div>
-          <span className="font-mono-nums text-sm font-bold text-[var(--text-primary)]">
-            Acumulado {ano}: {formatBRL(chartData.total)}
+          <span className="font-mono-nums text-sm font-bold text-[var(--text-primary)] whitespace-nowrap">
+            {chartData.isSnapshot ? `Posição ${ano}: ` : `Acumulado ${ano}: `}
+            {formatBRL(chartData.total)}
           </span>
         </div>
 
@@ -168,6 +300,8 @@ export const OrcamentoAnualTab: React.FC<OrcamentoAnualTabProps> = ({
           {MONTH_ABBR.map((mAbbr, idx) => {
             const val = chartData.months[idx] || 0;
             const pct = (Math.abs(val) / maxChartVal) * 100;
+            const isInVisibleSlice = visibleIndexSet.has(idx);
+            const isActiveMonth = activeAno === ano && activeMes === idx + 1;
             const barColor =
               selectedChartKey === 'SALDO'
                 ? val >= 0
@@ -178,10 +312,12 @@ export const OrcamentoAnualTab: React.FC<OrcamentoAnualTabProps> = ({
             return (
               <div
                 key={mAbbr}
-                className="flex flex-col items-center justify-end h-full gap-1.5 min-w-0"
+                className={`flex flex-col items-center justify-end h-full gap-1.5 min-w-0 transition-opacity ${
+                  isInVisibleSlice ? 'opacity-100' : 'opacity-50'
+                }`}
                 title={`${mAbbr}/${ano}: ${formatBRL(val)}`}
               >
-                <span className="font-mono-nums text-[9px] sm:text-[10px] font-medium text-[var(--text-secondary)] truncate max-w-full">
+                <span className="font-mono-nums text-[9px] sm:text-[10px] font-medium text-[var(--text-secondary)] whitespace-nowrap truncate max-w-full">
                   {val !== 0
                     ? Math.abs(val) >= 1000
                       ? `${(val / 1000).toFixed(1)}k`
@@ -196,7 +332,15 @@ export const OrcamentoAnualTab: React.FC<OrcamentoAnualTabProps> = ({
                     }}
                   />
                 </div>
-                <span className="font-mono-nums text-[9px] sm:text-[11px] font-semibold text-[var(--text-muted)]">
+                <span
+                  className={`font-mono-nums text-[9px] sm:text-[11px] font-semibold ${
+                    isActiveMonth
+                      ? 'text-[var(--accent-gold)] underline underline-offset-2'
+                      : isInVisibleSlice
+                        ? 'text-[var(--text-primary)]'
+                        : 'text-[var(--text-muted)]'
+                  }`}
+                >
                   {mAbbr}
                 </span>
               </div>
@@ -205,36 +349,117 @@ export const OrcamentoAnualTab: React.FC<OrcamentoAnualTabProps> = ({
         </div>
       </div>
 
-      {/* Pivot Matrix Table JAN-DEZ + TOTAL (Sticky header vertically + Sticky first column horizontally) */}
-      <div className="rounded-xl border-[1.5px] border-[var(--border-subtle)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] min-w-0">
-        <div className="sm:hidden px-3.5 py-2 border-b border-[var(--border-subtle)] bg-[var(--bg-header)] rounded-t-[10px] flex items-center justify-between text-[11px] font-medium text-[var(--text-secondary)]">
-          <span>Coluna fixa à esquerda</span>
-          <span className="text-[var(--accent-blue)] font-semibold">Deslize JAN–DEZ →</span>
+      {/* Pivot Matrix Card with Month Range Tabs */}
+      <div className="rounded-xl border-[1.5px] border-[var(--border-subtle)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] min-w-0 overflow-hidden">
+        {/* Range Selector & Active Slice Indicator */}
+        <div className="px-3.5 sm:px-4 py-3 border-b border-[var(--border-subtle)] bg-[var(--bg-header)] flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+              <CalendarRange className="w-4 h-4 text-[var(--accent-gold)] shrink-0" aria-hidden="true" />
+              <span>Recorte da Tabela:</span>
+            </span>
+            <span
+              data-testid="annual-active-range-badge"
+              className="inline-flex items-center px-2.5 py-0.5 rounded-md text-xs font-semibold bg-[var(--accent-soft-bg)] border border-[var(--accent-soft-border)] text-[var(--text-primary)]"
+            >
+              {rangeConfig.label}
+            </span>
+            <span className="text-xs text-[var(--text-muted)]">
+              {isFullYear
+                ? 'Exibindo todos os 12 meses e acumulado anual.'
+                : `Exibindo ${visibleMonthIndices.length} meses · coluna TOTAL reflete ${rangeConfig.periodTag}.`}
+            </span>
+          </div>
+
+          <div
+            role="tablist"
+            aria-label="Faixa de meses do orçamento anual"
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            {ANNUAL_MONTH_RANGES.map((opt) => {
+              const isActive = opt.id === monthRange;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  onClick={() => setMonthRange(opt.id)}
+                  className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap ${
+                    isActive
+                      ? 'bg-[var(--accent-primary)] border-[var(--accent-primary)] text-[var(--accent-primary-text)] shadow-xs'
+                      : 'bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
-        <div className="overflow-auto max-h-[68vh] sm:max-h-[72vh] rounded-b-[10px] sm:rounded-[10px]">
-          <table className="honey-table w-full text-left border-collapse min-w-[1140px]">
+
+        {/* Sticky Hint Bar (always on narrow viewports, or on tablets when showing 6/12 months) */}
+        <div
+          className={`px-3.5 py-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface-alt)] flex items-center justify-between text-[11px] font-medium text-[var(--text-secondary)] ${
+            monthRange === 'all' ? 'xl:hidden' : 'md:hidden'
+          }`}
+        >
+          <span>Coluna fixa à esquerda</span>
+          <span className="text-[var(--accent-blue)] font-semibold">
+            Deslize {rangeConfig.periodTag} →
+          </span>
+        </div>
+
+        <div
+          ref={tableScrollRef}
+          className="overflow-auto max-h-[68vh] sm:max-h-[72vh]"
+        >
+          <table
+            className={`honey-table w-full text-left border-separate border-spacing-0 [&_tbody_td]:border-b [&_tbody_td]:border-[var(--border-subtle)] ${tableMinWidthClass}`}
+          >
             <thead>
               <tr className="text-xs font-semibold text-[var(--text-secondary)]">
-                <th className="py-3 px-3 sm:px-4 sticky top-0 left-0 z-30 bg-[var(--bg-header)] border-b border-r border-[var(--border-subtle)] w-40 min-w-[160px] sm:w-64 sm:min-w-[240px]">
+                <th
+                  className={`py-3 px-3 sm:px-4 top-0 z-30 bg-[var(--bg-header)] border-b ${stickyColumnBaseClass} ${stickyWidthClass}`}
+                >
                   Categoria / Subcategoria
                 </th>
-                {MONTH_ABBR.map((m) => (
-                  <th
-                    key={m}
-                    className="py-3 px-2.5 sticky top-0 z-20 bg-[var(--bg-header)] border-b border-[var(--border-subtle)] text-right font-mono-nums w-24"
-                  >
-                    {m}
-                  </th>
-                ))}
-                <th className="py-3 px-4 sticky top-0 z-20 bg-[var(--bg-header)] border-b border-[var(--border-subtle)] text-right font-mono-nums w-28 text-[var(--text-primary)]">
-                  TOTAL
+                {visibleMonthIndices.map((idx) => {
+                  const m = MONTH_ABBR[idx];
+                  const isActiveMonth = activeAno === ano && activeMes === idx + 1;
+                  return (
+                    <th
+                      key={m}
+                      title={isActiveMonth ? `${m}/${ano} (Período ativo)` : `${m}/${ano}`}
+                      className={`${monthHeaderPaddingClass} sticky top-0 z-20 bg-[var(--bg-header)] border-b border-[var(--border-subtle)] text-right font-mono-nums whitespace-nowrap`}
+                    >
+                      <span className="inline-flex items-center justify-end gap-1">
+                        {isActiveMonth && (
+                          <span
+                            className="w-1.5 h-1.5 rounded-full bg-[var(--accent-gold)] inline-block shrink-0"
+                            aria-label="Mês ativo"
+                          />
+                        )}
+                        <span className={isActiveMonth ? 'underline underline-offset-4' : ''}>
+                          {m}
+                        </span>
+                      </span>
+                    </th>
+                  );
+                })}
+                <th
+                  className={`py-3 ${totalColumnClass} sticky top-0 z-20 bg-[var(--bg-header)] border-b border-[var(--border-subtle)] text-right font-mono-nums whitespace-nowrap text-[var(--text-primary)]`}
+                >
+                  {isFullYear ? 'TOTAL ANUAL' : `TOTAL (${rangeConfig.periodTag})`}
                 </th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[var(--border-subtle)] text-xs sm:text-sm">
+            <tbody className="text-xs sm:text-sm">
               {/* FONTES DE RECEITA Header */}
               <tr className="honey-pivot-row bg-[var(--pivot-income-bg)]">
-                <td className="py-2.5 px-3 sm:px-4 sticky left-0 z-10 bg-[var(--pivot-income-bg)] border-r border-[var(--border-subtle)] font-semibold text-[var(--semantic-income)]">
+                <td
+                  className={`py-2.5 px-3 sm:px-4 z-10 bg-[var(--pivot-income-bg)] ${stickyColumnBaseClass} ${stickyWidthClass} font-semibold text-[var(--semantic-income)]`}
+                >
                   <button
                     type="button"
                     aria-expanded={expandedReceitasSection}
@@ -248,19 +473,24 @@ export const OrcamentoAnualTab: React.FC<OrcamentoAnualTabProps> = ({
                     ) : (
                       <ChevronRight className="w-4 h-4 shrink-0" aria-hidden="true" />
                     )}
-                    <span>FONTES DE RECEITA</span>
+                    <span className="truncate">FONTES DE RECEITA</span>
                   </button>
                 </td>
-                {pivot.totalReceitasMonths.map((val, idx) => (
-                  <td
-                    key={idx}
-                    className="py-2.5 px-2.5 text-right font-mono-nums font-semibold text-[var(--semantic-income)]"
-                  >
-                    {val > 0 ? formatBRL(val) : '—'}
-                  </td>
-                ))}
-                <td className="py-2.5 px-4 text-right font-mono-nums font-bold text-[var(--semantic-income)]">
-                  {formatBRL(pivot.totalReceitasAno)}
+                {visibleMonthIndices.map((idx) => {
+                  const val = pivot.totalReceitasMonths[idx] || 0;
+                  return (
+                    <td
+                      key={idx}
+                      className={`py-2.5 ${monthCellPaddingClass} text-right font-mono-nums font-semibold whitespace-nowrap text-[var(--semantic-income)]`}
+                    >
+                      {val > 0 ? formatBRL(val) : '—'}
+                    </td>
+                  );
+                })}
+                <td
+                  className={`py-2.5 ${totalColumnClass} text-right font-mono-nums font-bold whitespace-nowrap text-[var(--semantic-income)]`}
+                >
+                  {formatBRL(sliceReceitasTotal)}
                 </td>
               </tr>
 
@@ -271,17 +501,21 @@ export const OrcamentoAnualTab: React.FC<OrcamentoAnualTabProps> = ({
                   const rowStickyBg = isSelected
                     ? 'bg-[var(--card-income-bg)]'
                     : 'bg-[var(--bg-surface)] group-hover:bg-[var(--bg-surface-alt)]';
+                  const grpSliceTotal = isFullYear
+                    ? grp.total
+                    : sumMonthsForIndices(grp.months, visibleMonthIndices);
+
                   return (
                     <React.Fragment key={`rec_${grp.categoria}`}>
                       <tr
                         className={`group hover:bg-[var(--bg-surface-hover)] transition-colors ${
-                          isSelected ? 'bg-[var(--card-income-bg)]' : ''
+                          isSelected ? 'honey-current-row bg-[var(--card-income-bg)]' : ''
                         }`}
                       >
                         <td
-                          className={`py-2 px-3 sm:px-4 pl-5 sm:pl-7 sticky left-0 z-10 ${rowStickyBg} border-r border-[var(--border-subtle)] transition-colors font-medium text-[var(--text-primary)]`}
+                          className={`py-2 px-3 sm:px-4 pl-4 sm:pl-6 z-10 ${rowStickyBg} ${stickyColumnBaseClass} ${stickyWidthClass} transition-colors font-medium text-[var(--text-primary)]`}
                         >
-                          <div className="flex items-center gap-1.5 sm:gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0">
                             <button
                               type="button"
                               aria-expanded={isOpen}
@@ -297,6 +531,7 @@ export const OrcamentoAnualTab: React.FC<OrcamentoAnualTabProps> = ({
                             </button>
                             <button
                               type="button"
+                              title={grp.categoria}
                               onClick={() =>
                                 setSelectedChartKey(`REC::${grp.categoria}`)
                               }
@@ -306,60 +541,85 @@ export const OrcamentoAnualTab: React.FC<OrcamentoAnualTabProps> = ({
                             </button>
                           </div>
                         </td>
-                        {grp.months.map((val, idx) => (
-                          <td
-                            key={idx}
-                            className="py-2 px-2.5 text-right font-mono-nums text-[var(--semantic-income)]"
-                          >
-                            {val > 0 ? formatBRL(val) : '—'}
-                          </td>
-                        ))}
-                        <td className="py-2 px-4 text-right font-mono-nums font-semibold text-[var(--semantic-income)]">
-                          {formatBRL(grp.total)}
+                        {visibleMonthIndices.map((idx) => {
+                          const val = grp.months[idx] || 0;
+                          return (
+                            <td
+                              key={idx}
+                              className={`py-2 ${monthCellPaddingClass} text-right font-mono-nums whitespace-nowrap text-[var(--semantic-income)]`}
+                            >
+                              {val > 0 ? formatBRL(val) : '—'}
+                            </td>
+                          );
+                        })}
+                        <td
+                          className={`py-2 ${totalColumnClass} text-right font-mono-nums font-semibold whitespace-nowrap text-[var(--semantic-income)]`}
+                        >
+                          {formatBRL(grpSliceTotal)}
                         </td>
                       </tr>
 
                       {isOpen &&
-                        grp.subcategories.map((sub) => (
-                          <tr
-                            key={`rec_sub_${grp.categoria}_${sub.subcategoria}`}
-                            className="hover:bg-[var(--bg-surface-hover)] text-xs"
-                          >
-                            <td className="py-1.5 px-3 sm:px-4 pl-9 sm:pl-14 sticky left-0 z-10 bg-[var(--bg-surface)] border-r border-[var(--border-subtle)] text-[var(--text-muted)] truncate max-w-[160px] sm:max-w-[240px]">
-                              {sub.subcategoria}
-                            </td>
-                            {sub.months.map((val, idx) => (
+                        grp.subcategories.map((sub) => {
+                          const subSliceTotal = isFullYear
+                            ? sub.total
+                            : sumMonthsForIndices(sub.months, visibleMonthIndices);
+                          return (
+                            <tr
+                              key={`rec_sub_${grp.categoria}_${sub.subcategoria}`}
+                              className="group hover:bg-[var(--bg-surface-hover)] text-xs"
+                            >
                               <td
-                                key={idx}
-                                className="py-1.5 px-2.5 text-right font-mono-nums text-[var(--text-muted)]"
+                                title={sub.subcategoria}
+                                className={`py-1.5 px-3 sm:px-4 pl-8 sm:pl-12 z-10 bg-[var(--bg-surface)] group-hover:bg-[var(--bg-surface-alt)] ${stickyColumnBaseClass} ${stickyWidthClass} text-[var(--text-muted)] truncate`}
                               >
-                                {val > 0 ? formatBRL(val) : '—'}
+                                {sub.subcategoria}
                               </td>
-                            ))}
-                            <td className="py-1.5 px-4 text-right font-mono-nums text-[var(--text-secondary)]">
-                              {sub.total > 0 ? formatBRL(sub.total) : '—'}
-                            </td>
-                          </tr>
-                        ))}
+                              {visibleMonthIndices.map((idx) => {
+                                const val = sub.months[idx] || 0;
+                                return (
+                                  <td
+                                    key={idx}
+                                    className={`py-1.5 ${monthCellPaddingClass} text-right font-mono-nums whitespace-nowrap text-[var(--text-muted)]`}
+                                  >
+                                    {val > 0 ? formatBRL(val) : '—'}
+                                  </td>
+                                );
+                              })}
+                              <td
+                                className={`py-1.5 ${totalColumnClass} text-right font-mono-nums whitespace-nowrap text-[var(--text-secondary)]`}
+                              >
+                                {subSliceTotal > 0 ? formatBRL(subSliceTotal) : '—'}
+                              </td>
+                            </tr>
+                          );
+                        })}
                     </React.Fragment>
                   );
                 })}
 
               {/* DESPESAS Header */}
               <tr className="honey-pivot-row bg-[var(--pivot-expense-bg)]">
-                <td className="py-2.5 px-3 sm:px-4 sticky left-0 z-10 bg-[var(--pivot-expense-bg)] border-r border-[var(--border-subtle)] font-semibold text-[var(--semantic-expense)]">
+                <td
+                  className={`py-2.5 px-3 sm:px-4 z-10 bg-[var(--pivot-expense-bg)] ${stickyColumnBaseClass} ${stickyWidthClass} font-semibold text-[var(--semantic-expense)] truncate`}
+                >
                   DESPESAS (CONSOLIDADO)
                 </td>
-                {pivot.totalDespesasMonths.map((val, idx) => (
-                  <td
-                    key={idx}
-                    className="py-2.5 px-2.5 text-right font-mono-nums font-semibold text-[var(--semantic-expense)]"
-                  >
-                    {val > 0 ? formatBRL(val) : '—'}
-                  </td>
-                ))}
-                <td className="py-2.5 px-4 text-right font-mono-nums font-bold text-[var(--semantic-expense)]">
-                  {formatBRL(pivot.totalDespesasAno)}
+                {visibleMonthIndices.map((idx) => {
+                  const val = pivot.totalDespesasMonths[idx] || 0;
+                  return (
+                    <td
+                      key={idx}
+                      className={`py-2.5 ${monthCellPaddingClass} text-right font-mono-nums font-semibold whitespace-nowrap text-[var(--semantic-expense)]`}
+                    >
+                      {val > 0 ? formatBRL(val) : '—'}
+                    </td>
+                  );
+                })}
+                <td
+                  className={`py-2.5 ${totalColumnClass} text-right font-mono-nums font-bold whitespace-nowrap text-[var(--semantic-expense)]`}
+                >
+                  {formatBRL(sliceDespesasTotal)}
                 </td>
               </tr>
 
@@ -369,17 +629,21 @@ export const OrcamentoAnualTab: React.FC<OrcamentoAnualTabProps> = ({
                 const rowStickyBg = isSelected
                   ? 'bg-[var(--card-gold-bg)]'
                   : 'bg-[var(--bg-surface)] group-hover:bg-[var(--bg-surface-alt)]';
+                const grpSliceTotal = isFullYear
+                  ? grp.total
+                  : sumMonthsForIndices(grp.months, visibleMonthIndices);
+
                 return (
                   <React.Fragment key={`desp_${grp.categoria}`}>
                     <tr
                       className={`group hover:bg-[var(--bg-surface-hover)] transition-colors ${
-                        isSelected ? 'bg-[var(--card-gold-bg)]' : ''
+                        isSelected ? 'honey-current-row bg-[var(--card-gold-bg)]' : ''
                       }`}
                     >
                       <td
-                        className={`py-2 px-3 sm:px-4 pl-5 sm:pl-7 sticky left-0 z-10 ${rowStickyBg} border-r border-[var(--border-subtle)] transition-colors font-medium text-[var(--text-primary)]`}
+                        className={`py-2 px-3 sm:px-4 pl-4 sm:pl-6 z-10 ${rowStickyBg} ${stickyColumnBaseClass} ${stickyWidthClass} transition-colors font-medium text-[var(--text-primary)]`}
                       >
-                        <div className="flex items-center gap-1.5 sm:gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
                           <button
                             type="button"
                             aria-expanded={isOpen}
@@ -395,6 +659,7 @@ export const OrcamentoAnualTab: React.FC<OrcamentoAnualTabProps> = ({
                           </button>
                           <button
                             type="button"
+                            title={grp.categoria}
                             onClick={() =>
                               setSelectedChartKey(`DESP::${grp.categoria}`)
                             }
@@ -404,72 +669,149 @@ export const OrcamentoAnualTab: React.FC<OrcamentoAnualTabProps> = ({
                           </button>
                         </div>
                       </td>
-                      {grp.months.map((val, idx) => (
-                        <td
-                          key={idx}
-                          className="py-2 px-2.5 text-right font-mono-nums text-[var(--text-secondary)]"
-                        >
-                          {val > 0 ? formatBRL(val) : '—'}
-                        </td>
-                      ))}
-                      <td className="py-2 px-4 text-right font-mono-nums font-semibold text-[var(--semantic-expense)]">
-                        {formatBRL(grp.total)}
+                      {visibleMonthIndices.map((idx) => {
+                        const val = grp.months[idx] || 0;
+                        return (
+                          <td
+                            key={idx}
+                            className={`py-2 ${monthCellPaddingClass} text-right font-mono-nums whitespace-nowrap text-[var(--text-secondary)]`}
+                          >
+                            {val > 0 ? formatBRL(val) : '—'}
+                          </td>
+                        );
+                      })}
+                      <td
+                        className={`py-2 ${totalColumnClass} text-right font-mono-nums font-semibold whitespace-nowrap text-[var(--semantic-expense)]`}
+                      >
+                        {formatBRL(grpSliceTotal)}
                       </td>
                     </tr>
 
                     {isOpen &&
-                      grp.subcategories.map((sub) => (
-                        <tr
-                          key={`desp_sub_${grp.categoria}_${sub.subcategoria}`}
-                          className="hover:bg-[var(--bg-surface-hover)] text-xs"
-                        >
-                          <td className="py-1.5 px-3 sm:px-4 pl-9 sm:pl-14 sticky left-0 z-10 bg-[var(--bg-surface)] border-r border-[var(--border-subtle)] text-[var(--text-muted)] truncate max-w-[160px] sm:max-w-[240px]">
-                            {sub.subcategoria}
-                          </td>
-                          {sub.months.map((val, idx) => (
+                      grp.subcategories.map((sub) => {
+                        const subSliceTotal = isFullYear
+                          ? sub.total
+                          : sumMonthsForIndices(sub.months, visibleMonthIndices);
+                        return (
+                          <tr
+                            key={`desp_sub_${grp.categoria}_${sub.subcategoria}`}
+                            className="group hover:bg-[var(--bg-surface-hover)] text-xs"
+                          >
                             <td
-                              key={idx}
-                              className="py-1.5 px-2.5 text-right font-mono-nums text-[var(--text-muted)]"
+                              title={sub.subcategoria}
+                              className={`py-1.5 px-3 sm:px-4 pl-8 sm:pl-12 z-10 bg-[var(--bg-surface)] group-hover:bg-[var(--bg-surface-alt)] ${stickyColumnBaseClass} ${stickyWidthClass} text-[var(--text-muted)] truncate`}
                             >
-                              {val > 0 ? formatBRL(val) : '—'}
+                              {sub.subcategoria}
                             </td>
-                          ))}
-                          <td className="py-1.5 px-4 text-right font-mono-nums text-[var(--text-secondary)]">
-                            {sub.total > 0 ? formatBRL(sub.total) : '—'}
-                          </td>
-                        </tr>
-                      ))}
+                            {visibleMonthIndices.map((idx) => {
+                              const val = sub.months[idx] || 0;
+                              return (
+                                <td
+                                  key={idx}
+                                  className={`py-1.5 ${monthCellPaddingClass} text-right font-mono-nums whitespace-nowrap text-[var(--text-muted)]`}
+                                >
+                                  {val > 0 ? formatBRL(val) : '—'}
+                                </td>
+                              );
+                            })}
+                            <td
+                              className={`py-1.5 ${totalColumnClass} text-right font-mono-nums whitespace-nowrap text-[var(--text-secondary)]`}
+                            >
+                              {subSliceTotal > 0 ? formatBRL(subSliceTotal) : '—'}
+                            </td>
+                          </tr>
+                        );
+                      })}
                   </React.Fragment>
                 );
               })}
 
-              {/* SALDO ANUAL Row */}
-              <tr className="honey-pivot-row bg-[var(--bg-header)] border-t-2 border-[var(--border-strong)]">
-                <td className="py-3 px-3 sm:px-4 sticky left-0 z-10 bg-[var(--bg-header)] border-r border-[var(--border-subtle)] font-display font-bold text-[var(--text-primary)]">
+              {/* SALDO MENSAL / ANUAL Row */}
+              <tr className="honey-pivot-row bg-[var(--bg-header)] [&>td]:border-t-2 [&>td]:border-[var(--border-strong)]">
+                <td
+                  className={`py-3 px-3 sm:px-4 z-10 bg-[var(--bg-header)] ${stickyColumnBaseClass} ${stickyWidthClass} font-display font-bold text-[var(--text-primary)] whitespace-nowrap`}
+                >
                   SALDO MENSAL / ANUAL
                 </td>
-                {pivot.saldoMonths.map((val, idx) => (
-                  <td
-                    key={idx}
-                    className={`py-3 px-2.5 text-right font-mono-nums font-bold ${
-                      val > 0
-                        ? 'text-[var(--semantic-income)]'
-                        : val < 0
-                          ? 'text-[var(--semantic-expense)]'
-                          : 'text-[var(--text-muted)]'
-                    }`}
-                  >
-                    {val !== 0 ? formatBRL(val, true) : '—'}
-                  </td>
-                ))}
+                {visibleMonthIndices.map((idx) => {
+                  const val = pivot.saldoMonths[idx] || 0;
+                  return (
+                    <td
+                      key={idx}
+                      className={`py-3 ${monthCellPaddingClass} text-right font-mono-nums font-bold whitespace-nowrap ${
+                        val > 0
+                          ? 'text-[var(--semantic-income)]'
+                          : val < 0
+                            ? 'text-[var(--semantic-expense)]'
+                            : 'text-[var(--text-muted)]'
+                      }`}
+                    >
+                      {val !== 0 ? formatBRL(val, true) : '—'}
+                    </td>
+                  );
+                })}
                 <td
-                  className={`py-3 px-4 text-right font-mono-nums font-bold ${
-                    pivot.saldoAno >= 0
+                  className={`py-3 ${totalColumnClass} text-right font-mono-nums font-bold whitespace-nowrap ${
+                    sliceSaldoTotal >= 0
                       ? 'text-[var(--semantic-income)]'
                       : 'text-[var(--semantic-expense)]'
                   }`}
                 >
-                  {formatBRL(pivot.saldoAno, true)}
+                  {formatBRL(sliceSaldoTotal, true)}
+                </td>
+              </tr>
+
+              {/* PATRIMÔNIO INVESTIDO (BANCOS) Row */}
+              <tr
+                data-testid="annual-investments-row"
+                className={`honey-pivot-row transition-colors ${
+                  selectedChartKey === 'PATRIMONIO_INVESTIDO'
+                    ? 'bg-[var(--card-blue-bg)]'
+                    : 'bg-[var(--bg-surface-alt)]'
+                }`}
+              >
+                <td
+                  className={`py-3 px-3 sm:px-4 z-10 ${stickyColumnBaseClass} ${stickyWidthClass} font-display font-bold text-[var(--accent-blue)] whitespace-nowrap ${
+                    selectedChartKey === 'PATRIMONIO_INVESTIDO'
+                      ? 'bg-[var(--card-blue-bg)]'
+                      : 'bg-[var(--bg-surface-alt)]'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setSelectedChartKey('PATRIMONIO_INVESTIDO')}
+                    className="text-left hover:underline cursor-pointer truncate max-w-full"
+                    title="PATRIMÔNIO INVESTIDO (BANCOS)"
+                  >
+                    PATRIMÔNIO INVESTIDO (BANCOS)
+                  </button>
+                </td>
+                {visibleMonthIndices.map((idx) => {
+                  const val = bankInvestments.months[idx];
+                  return (
+                    <td
+                      key={idx}
+                      className={`py-3 ${monthCellPaddingClass} text-right font-mono-nums font-semibold whitespace-nowrap ${
+                        val !== null
+                          ? 'text-[var(--accent-blue)]'
+                          : 'text-[var(--text-muted)]'
+                      }`}
+                    >
+                      {val !== null ? formatBRL(val) : '—'}
+                    </td>
+                  );
+                })}
+                <td
+                  title={
+                    isFullYear
+                      ? 'Posição mais recente no ano'
+                      : `Posição mais recente em ${rangeConfig.periodTag}`
+                  }
+                  className={`py-3 ${totalColumnClass} text-right font-mono-nums font-bold whitespace-nowrap text-[var(--accent-blue)]`}
+                >
+                  {sliceBankInvestmentLatest !== null
+                    ? formatBRL(sliceBankInvestmentLatest)
+                    : '—'}
                 </td>
               </tr>
             </tbody>

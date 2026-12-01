@@ -6,6 +6,7 @@ import type {
   PeriodSnapshot,
 } from '../types/finance';
 import { getPeriodKey } from '../utils/format';
+import { createDefaultMarketRatesCache } from '../utils/marketSync';
 
 export const DEFAULT_CATEGORIES: CategoryConfig[] = [
   {
@@ -189,6 +190,7 @@ export function createInitialFinanceStore(): FinanceStore {
     mes: activeMes,
     lancamentos: [],
     bancos: DEFAULT_BANKS.map((b) => ({ ...b, updatedAt: nowIso })),
+    ativos: [],
     metas: {},
   };
 
@@ -207,6 +209,7 @@ export function createInitialFinanceStore(): FinanceStore {
     titulares: [...DEFAULT_TITULARES],
     formasPagamento: [...DEFAULT_PAYMENT_METHODS],
     cartoes: DEFAULT_CREDIT_CARDS.map((c) => ({ ...c, updatedAt: nowIso })),
+    marketCache: createDefaultMarketRatesCache(nowIso),
   };
 }
 

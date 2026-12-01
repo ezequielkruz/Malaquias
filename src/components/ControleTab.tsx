@@ -846,7 +846,7 @@ export const ControleTab: React.FC<ControleTabProps> = ({
                   </div>
 
                   <span
-                    className={`font-mono-nums text-base font-bold shrink-0 ${
+                    className={`font-mono-nums text-base font-bold shrink-0 whitespace-nowrap ${
                       tx.tipo === 'RECEITA'
                         ? 'text-[var(--semantic-income)]'
                         : 'text-[var(--semantic-expense)]'
@@ -909,20 +909,20 @@ export const ControleTab: React.FC<ControleTabProps> = ({
           </div>
           <div className="flex items-center justify-between">
             <span className="text-[var(--text-muted)]">Receitas</span>
-            <strong className="text-[var(--semantic-income)]">{formatBRL(totals.receitas)}</strong>
+            <strong className="text-[var(--semantic-income)] whitespace-nowrap">{formatBRL(totals.receitas)}</strong>
           </div>
           <div className="flex items-center justify-between">
             <span className="text-[var(--text-muted)]">Despesas</span>
-            <strong className="text-[var(--semantic-expense)]">{formatBRL(totals.despesas)}</strong>
+            <strong className="text-[var(--semantic-expense)] whitespace-nowrap">{formatBRL(totals.despesas)}</strong>
           </div>
           <div className="flex items-center justify-between pt-2 border-t border-[var(--border-subtle)]">
             <span className="text-[var(--text-secondary)] font-semibold">Saldo</span>
             <strong
-              className={
+              className={`whitespace-nowrap ${
                 totals.saldo >= 0
                   ? 'text-[var(--semantic-income)]'
                   : 'text-[var(--semantic-expense)]'
-              }
+              }`}
             >
               {formatBRL(totals.saldo, true)}
             </strong>
@@ -1306,7 +1306,7 @@ export const ControleTab: React.FC<ControleTabProps> = ({
                         {tx.descricao}
                       </td>
                       <td
-                        className={`py-2.5 px-3 text-right font-mono-nums font-semibold ${
+                        className={`py-2.5 px-3 text-right font-mono-nums font-semibold whitespace-nowrap ${
                           tx.tipo === 'RECEITA'
                             ? 'text-[var(--semantic-income)]'
                             : 'text-[var(--semantic-expense)]'
@@ -1371,19 +1371,19 @@ export const ControleTab: React.FC<ControleTabProps> = ({
             lançamento(s)
           </span>
           <div className="flex flex-wrap items-center gap-6 font-mono-nums">
-            <span className="text-[var(--text-muted)]">
+            <span className="text-[var(--text-muted)] whitespace-nowrap">
               Receitas:{' '}
               <strong className="text-[var(--semantic-income)]">
                 {formatBRL(totals.receitas)}
               </strong>
             </span>
-            <span className="text-[var(--text-muted)]">
+            <span className="text-[var(--text-muted)] whitespace-nowrap">
               Despesas:{' '}
               <strong className="text-[var(--semantic-expense)]">
                 {formatBRL(totals.despesas)}
               </strong>
             </span>
-            <span className="text-[var(--text-muted)]">
+            <span className="text-[var(--text-muted)] whitespace-nowrap">
               Saldo:{' '}
               <strong
                 className={

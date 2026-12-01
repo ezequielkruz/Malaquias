@@ -1,9 +1,11 @@
 import type {
   BankAccount,
+  BankAssetItem,
   CategoryConfig,
   CreditCardConfig,
   FinanceStore,
   FullBackupExportPayload,
+  MarketRatesCache,
   PeriodExportPayload,
   PeriodSnapshot,
   Transaction,
@@ -21,6 +23,14 @@ import {
   parseFlexibleDate,
   toTimestampMs,
 } from './format';
+import {
+  reconcileBanksWithAssets,
+  sanitizeBankAssetItem,
+} from './investments';
+import {
+  mergeMarketRatesCaches,
+  sanitizeMarketRatesCache,
+} from './marketSync';
 
 export interface CategoryBreakdownItem {
   categoria: string;
@@ -45,6 +55,8 @@ export interface DashboardSummary {
 export interface BankCalculatedMetrics {
   liquidez: number;
   investidoECripto: number;
+  autoFaturaCC: number;
+  manualFaturaAdjustment: number;
   faturaDeduction: number;
   subtotalLiquido: number;
 }
@@ -57,32 +69,195 @@ export interface ConsolidatedBanksSummary {
   totalInvestimentos: number;
   totalCripto: number;
   totalInvestidoECripto: number;
+  totalAutoFaturaCC: number;
+  unassignedFaturaCC: number;
+  unassignedCardNames: string[];
   totalFaturaCC: number;
   totalDividendos: number;
   patrimonioLiquidoTotal: number;
 }
 
-export function computeBankMetrics(bank: BankAccount): BankCalculatedMetrics {
+export interface PeriodCreditCardInvoices {
+  byBankId: Record<string, number>;
+  unassignedTotal: number;
+  unassignedCardNames: string[];
+  totalAutoFaturaCC: number;
+}
+
+function normalizeMatchText(input?: string): string {
+  return String(input || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function isCreditCardExpenseTransaction(tx: Transaction): boolean {
+  if (tx.tipo !== 'DESPESA') return false;
+  const formaNorm = normalizeMatchText(tx.formaPagamento);
+  if (
+    formaNorm === 'cc' ||
+    formaNorm.startsWith('cc ') ||
+    formaNorm.startsWith('cc·') ||
+    formaNorm.startsWith('cc-') ||
+    formaNorm.includes('cartao') ||
+    formaNorm.includes('credito')
+  ) {
+    return true;
+  }
+  return Boolean(tx.cartaoId || tx.cartaoNome);
+}
+
+function matchBankByText(
+  candidateText: string,
+  banks: BankAccount[],
+): BankAccount | null {
+  const candNorm = normalizeMatchText(candidateText);
+  if (!candNorm || banks.length === 0) return null;
+
+  // 1. Exact bank name match
+  for (const bank of banks) {
+    const bankNorm = normalizeMatchText(bank.nome);
+    if (bankNorm && bankNorm === candNorm) {
+      return bank;
+    }
+  }
+
+  // 2. Substring / word match (preferring longest matching bank name)
+  let bestBank: BankAccount | null = null;
+  let bestLen = 0;
+  for (const bank of banks) {
+    const bankNorm = normalizeMatchText(bank.nome);
+    if (bankNorm.length < 2) continue;
+    if (candNorm.includes(bankNorm) || (candNorm.length >= 3 && bankNorm.includes(candNorm))) {
+      if (bankNorm.length > bestLen) {
+        bestLen = bankNorm.length;
+        bestBank = bank;
+      }
+    }
+  }
+  return bestBank;
+}
+
+export function findMatchingBankIdForTransaction(
+  tx: Transaction,
+  banks: BankAccount[],
+  cartoes: CreditCardConfig[] = [],
+): string | null {
+  if (banks.length === 0) return null;
+
+  if (tx.cartaoNome) {
+    const match = matchBankByText(tx.cartaoNome, banks);
+    if (match) return match.id;
+  }
+
+  if (tx.cartaoId) {
+    const card = cartoes.find((c) => c.id === tx.cartaoId);
+    if (card) {
+      const match = matchBankByText(card.nome, banks);
+      if (match) return match.id;
+    }
+  }
+
+  const formaClean = normalizeMatchText(tx.formaPagamento)
+    .replace(/\b(cc|cartao|de|credito)\b/g, ' ')
+    .replace(/[·\-_/]+/g, ' ')
+    .trim();
+  if (formaClean) {
+    const match = matchBankByText(formaClean, banks);
+    if (match) return match.id;
+  }
+
+  if (tx.obs) {
+    const match = matchBankByText(tx.obs, banks);
+    if (match) return match.id;
+  }
+
+  return null;
+}
+
+export function computePeriodCreditCardInvoices(
+  transactions: Transaction[],
+  banks: BankAccount[],
+  cartoes: CreditCardConfig[] = [],
+): PeriodCreditCardInvoices {
+  const byBankId: Record<string, number> = {};
+  for (const bank of banks) {
+    byBankId[bank.id] = 0;
+  }
+
+  let unassignedTotal = 0;
+  const unassignedNamesSet = new Set<string>();
+  let totalAutoFaturaCC = 0;
+
+  for (const tx of transactions) {
+    if (!isCreditCardExpenseTransaction(tx)) continue;
+    const val = Number(tx.valor) || 0;
+    if (val <= 0) continue;
+
+    totalAutoFaturaCC += val;
+    const matchedBankId = findMatchingBankIdForTransaction(tx, banks, cartoes);
+    if (matchedBankId && matchedBankId in byBankId) {
+      byBankId[matchedBankId] += val;
+    } else {
+      unassignedTotal += val;
+      const cardLabel =
+        tx.cartaoNome?.trim() ||
+        (tx.cartaoId
+          ? cartoes.find((c) => c.id === tx.cartaoId)?.nome
+          : undefined) ||
+        tx.formaPagamento?.trim() ||
+        'Cartão';
+      unassignedNamesSet.add(cardLabel);
+    }
+  }
+
+  return {
+    byBankId,
+    unassignedTotal,
+    unassignedCardNames: Array.from(unassignedNamesSet),
+    totalAutoFaturaCC,
+  };
+}
+
+export function computeBankMetrics(
+  bank: BankAccount,
+  autoFaturaCC = 0,
+): BankCalculatedMetrics {
   const liquidez =
     (bank.saldoConta || 0) -
     (bank.descontoComprometido || 0) +
     (bank.caixinhaCofrinho || 0);
   const investidoECripto = (bank.investimentos || 0) + (bank.criptomoedas || 0);
-  const faturaDeduction = Math.abs(bank.faturaCC || 0);
+  const safeAuto = Math.max(0, Number(autoFaturaCC) || 0);
+  const manualRaw = Number(bank.faturaCC) || 0;
+  const faturaDeduction =
+    safeAuto > 0
+      ? Math.max(0, safeAuto + manualRaw)
+      : Math.abs(manualRaw);
   const subtotalLiquido = liquidez + investidoECripto - faturaDeduction;
 
   return {
     liquidez,
     investidoECripto,
+    autoFaturaCC: safeAuto,
+    manualFaturaAdjustment: manualRaw,
     faturaDeduction,
     subtotalLiquido,
   };
 }
 
-export function computeConsolidatedBanks(banks: BankAccount[]): ConsolidatedBanksSummary {
-  return banks.reduce<ConsolidatedBanksSummary>(
+export function computeConsolidatedBanks(
+  banks: BankAccount[],
+  transactions: Transaction[] = [],
+  cartoes: CreditCardConfig[] = [],
+): ConsolidatedBanksSummary {
+  const invoices = computePeriodCreditCardInvoices(transactions, banks, cartoes);
+
+  const base = banks.reduce<ConsolidatedBanksSummary>(
     (acc, bank) => {
-      const m = computeBankMetrics(bank);
+      const m = computeBankMetrics(bank, invoices.byBankId[bank.id] || 0);
       acc.totalSaldoConta += bank.saldoConta || 0;
       acc.totalComprometido += bank.descontoComprometido || 0;
       acc.totalCaixinhas += bank.caixinhaCofrinho || 0;
@@ -90,6 +265,7 @@ export function computeConsolidatedBanks(banks: BankAccount[]): ConsolidatedBank
       acc.totalInvestimentos += bank.investimentos || 0;
       acc.totalCripto += bank.criptomoedas || 0;
       acc.totalInvestidoECripto += m.investidoECripto;
+      acc.totalAutoFaturaCC += m.autoFaturaCC;
       acc.totalFaturaCC += m.faturaDeduction;
       acc.totalDividendos += bank.dividendosRecebidos || 0;
       acc.patrimonioLiquidoTotal += m.subtotalLiquido;
@@ -103,17 +279,31 @@ export function computeConsolidatedBanks(banks: BankAccount[]): ConsolidatedBank
       totalInvestimentos: 0,
       totalCripto: 0,
       totalInvestidoECripto: 0,
+      totalAutoFaturaCC: invoices.totalAutoFaturaCC,
+      unassignedFaturaCC: invoices.unassignedTotal,
+      unassignedCardNames: invoices.unassignedCardNames,
       totalFaturaCC: 0,
       totalDividendos: 0,
       patrimonioLiquidoTotal: 0,
     },
   );
+
+  if (invoices.unassignedTotal > 0) {
+    base.totalFaturaCC += invoices.unassignedTotal;
+    base.patrimonioLiquidoTotal -= invoices.unassignedTotal;
+  }
+  base.totalAutoFaturaCC = invoices.totalAutoFaturaCC;
+  base.unassignedFaturaCC = invoices.unassignedTotal;
+  base.unassignedCardNames = invoices.unassignedCardNames;
+
+  return base;
 }
 
 export function computeDashboardSummary(
   transactions: Transaction[],
   banks: BankAccount[],
   titularFilter = 'Todos',
+  cartoes: CreditCardConfig[] = [],
 ): DashboardSummary {
   const filtered =
     titularFilter === 'Todos'
@@ -154,7 +344,7 @@ export function computeDashboardSummary(
     }))
     .sort((a, b) => b.valor - a.valor);
 
-  const bankTotals = computeConsolidatedBanks(banks);
+  const bankTotals = computeConsolidatedBanks(banks, transactions, cartoes);
 
   return {
     totalReceitas,
@@ -526,35 +716,330 @@ export function computeAnnualPivot(
   };
 }
 
+export function hasAnyNonZeroBankBalance(banks?: BankAccount[]): boolean {
+  if (!Array.isArray(banks) || banks.length === 0) return false;
+  return banks.some(
+    (b) =>
+      (Number(b.saldoConta) || 0) !== 0 ||
+      (Number(b.descontoComprometido) || 0) !== 0 ||
+      (Number(b.caixinhaCofrinho) || 0) !== 0 ||
+      (Number(b.investimentos) || 0) !== 0 ||
+      (Number(b.criptomoedas) || 0) !== 0 ||
+      (Number(b.faturaCC) || 0) !== 0 ||
+      (Number(b.dividendosRecebidos) || 0) !== 0,
+  );
+}
+
+export function hasPermanentBankBalances(banks?: BankAccount[]): boolean {
+  if (!Array.isArray(banks) || banks.length === 0) return false;
+  return banks.some(
+    (b) =>
+      (Number(b.saldoConta) || 0) !== 0 ||
+      (Number(b.descontoComprometido) || 0) !== 0 ||
+      (Number(b.caixinhaCofrinho) || 0) !== 0 ||
+      (Number(b.investimentos) || 0) !== 0 ||
+      (Number(b.criptomoedas) || 0) !== 0,
+  );
+}
+
+export function hasAnyAssets(ativos?: BankAssetItem[]): boolean {
+  return Array.isArray(ativos) && ativos.length > 0;
+}
+
+export function isPeriodBankSnapshotManual(snap?: PeriodSnapshot): boolean {
+  if (!snap) return false;
+  if (snap.bancosManualmenteEditados === true) return true;
+  if (snap.bancosManualmenteEditados === false) return false;
+  return hasAnyNonZeroBankBalance(snap.bancos) || hasAnyAssets(snap.ativos);
+}
+
+export function makePeriodBankId(
+  sourceId: string | undefined,
+  bankName: string,
+  targetKey: string,
+): string {
+  const baseFromId = sourceId
+    ? String(sourceId).replace(/__\d{4}-\d{2}$/, '').trim()
+    : '';
+  const slug =
+    normalizeMatchText(bankName).replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') ||
+    'inst';
+  const base = baseFromId || `bank_${slug}`;
+  return `${base}__${targetKey}`;
+}
+
+export function cloneCarriedForwardBanks(
+  templateBanks: BankAccount[],
+  targetKey: string,
+): BankAccount[] {
+  return templateBanks.map((b) => ({
+    ...b,
+    id: makePeriodBankId(b.id, b.nome, targetKey),
+    // Monthly items start at 0 in a newly carried-forward month;
+    // credit card invoice will be computed automatically from the month's CC expenses
+    faturaCC: 0,
+    dividendosRecebidos: 0,
+  }));
+}
+
+export function cloneCarriedForwardAssets(
+  templateAssets: BankAssetItem[] | undefined,
+  carriedBanks: BankAccount[],
+): BankAssetItem[] {
+  if (!Array.isArray(templateAssets) || templateAssets.length === 0) {
+    return [];
+  }
+
+  return templateAssets.map((asset) => {
+    const assetBankBase = String(asset.bancoId || '')
+      .replace(/__\d{4}-\d{2}$/, '')
+      .trim();
+    const assetBankNorm = normalizeMatchText(asset.bancoNome);
+
+    const matchedBank =
+      carriedBanks.find(
+        (b) =>
+          b.id === asset.bancoId ||
+          (assetBankBase &&
+            b.id.replace(/__\d{4}-\d{2}$/, '').trim() === assetBankBase),
+      ) ||
+      carriedBanks.find(
+        (b) => assetBankNorm && normalizeMatchText(b.nome) === assetBankNorm,
+      );
+
+    return {
+      ...asset,
+      bancoId: matchedBank ? matchedBank.id : asset.bancoId,
+      bancoNome: matchedBank ? matchedBank.nome : asset.bancoNome,
+    };
+  });
+}
+
+export function findPriorTemplateBanksForPeriod(
+  periods: Record<string, PeriodSnapshot>,
+  targetKey: string,
+): BankAccount[] | null {
+  const priorKeys = Object.keys(periods)
+    .filter((k) => k < targetKey)
+    .sort((a, b) => b.localeCompare(a));
+
+  // First prefer nearest prior period that was manually edited or has permanent balances/assets
+  for (const k of priorKeys) {
+    const snap = periods[k];
+    if (
+      snap?.bancos?.length &&
+      (isPeriodBankSnapshotManual(snap) ||
+        hasPermanentBankBalances(snap.bancos) ||
+        hasAnyAssets(snap.ativos))
+    ) {
+      return snap.bancos;
+    }
+  }
+
+  // Otherwise nearest prior period with any bank entries
+  for (const k of priorKeys) {
+    const snap = periods[k];
+    if (snap?.bancos?.length) {
+      return snap.bancos;
+    }
+  }
+
+  return null;
+}
+
+export function findPriorTemplateAssetsForPeriod(
+  periods: Record<string, PeriodSnapshot>,
+  targetKey: string,
+): BankAssetItem[] | null {
+  const priorKeys = Object.keys(periods)
+    .filter((k) => k < targetKey)
+    .sort((a, b) => b.localeCompare(a));
+
+  for (const k of priorKeys) {
+    const snap = periods[k];
+    if (
+      snap &&
+      (isPeriodBankSnapshotManual(snap) || hasAnyAssets(snap.ativos))
+    ) {
+      return Array.isArray(snap.ativos) ? snap.ativos : [];
+    }
+  }
+
+  for (const k of priorKeys) {
+    const snap = periods[k];
+    if (hasAnyAssets(snap?.ativos)) {
+      return snap.ativos!;
+    }
+  }
+
+  return null;
+}
+
+export function findTemplateBanksForPeriod(
+  periods: Record<string, PeriodSnapshot>,
+  targetKey: string,
+): BankAccount[] {
+  const prior = findPriorTemplateBanksForPeriod(periods, targetKey);
+  if (prior) return prior;
+
+  const laterKeys = Object.keys(periods)
+    .filter((k) => k > targetKey)
+    .sort((a, b) => a.localeCompare(b));
+  for (const k of laterKeys) {
+    const snap = periods[k];
+    if (snap?.bancos?.length && isPeriodBankSnapshotManual(snap)) {
+      return snap.bancos;
+    }
+  }
+  for (const k of laterKeys) {
+    const snap = periods[k];
+    if (snap?.bancos?.length) {
+      return snap.bancos;
+    }
+  }
+
+  return DEFAULT_BANKS;
+}
+
+export function findTemplateAssetsForPeriod(
+  periods: Record<string, PeriodSnapshot>,
+  targetKey: string,
+): BankAssetItem[] {
+  const prior = findPriorTemplateAssetsForPeriod(periods, targetKey);
+  if (prior) return prior;
+
+  const laterKeys = Object.keys(periods)
+    .filter((k) => k > targetKey)
+    .sort((a, b) => a.localeCompare(b));
+  for (const k of laterKeys) {
+    const snap = periods[k];
+    if (hasAnyAssets(snap?.ativos) && isPeriodBankSnapshotManual(snap)) {
+      return snap.ativos!;
+    }
+  }
+  for (const k of laterKeys) {
+    const snap = periods[k];
+    if (hasAnyAssets(snap?.ativos)) {
+      return snap.ativos!;
+    }
+  }
+
+  return [];
+}
+
+export function propagateBankChangesToUneditedPeriods(
+  periods: Record<string, PeriodSnapshot>,
+  sourceKey: string,
+): Record<string, PeriodSnapshot> {
+  const sourceSnap = periods[sourceKey];
+  if (!sourceSnap || !Array.isArray(sourceSnap.bancos)) {
+    return periods;
+  }
+
+  const followingKeys = Object.keys(periods)
+    .filter((k) => k > sourceKey)
+    .sort((a, b) => a.localeCompare(b));
+
+  if (followingKeys.length === 0) return periods;
+
+  const nextPeriods = { ...periods };
+  for (const k of followingKeys) {
+    const target = nextPeriods[k];
+    if (!target) continue;
+    if (isPeriodBankSnapshotManual(target)) {
+      // Stop propagating at the first manually edited following period
+      break;
+    }
+    const carriedBanks = cloneCarriedForwardBanks(sourceSnap.bancos, k);
+    const carriedAssets = cloneCarriedForwardAssets(
+      sourceSnap.ativos,
+      carriedBanks,
+    );
+    nextPeriods[k] = {
+      ...target,
+      bancos: reconcileBanksWithAssets(carriedBanks, carriedAssets),
+      ativos: carriedAssets,
+      bancosManualmenteEditados: false,
+    };
+  }
+
+  return nextPeriods;
+}
+
 export function getOrCreatePeriodSnapshot(
   store: FinanceStore,
   ano: number,
   mes: number,
 ): PeriodSnapshot {
   const key = getPeriodKey(ano, mes);
-  if (store.periods[key]) {
-    return store.periods[key];
+  const existing = store.periods[key];
+  if (existing) {
+    if (isPeriodBankSnapshotManual(existing)) {
+      const ativos = Array.isArray(existing.ativos) ? existing.ativos : [];
+      return {
+        ...existing,
+        ativos,
+        bancos:
+          ativos.length > 0
+            ? reconcileBanksWithAssets(existing.bancos, ativos)
+            : existing.bancos,
+      };
+    }
+    const priorBanks = findPriorTemplateBanksForPeriod(store.periods, key);
+    const priorAssets = findPriorTemplateAssetsForPeriod(store.periods, key);
+    if (
+      priorBanks &&
+      (hasPermanentBankBalances(priorBanks) ||
+        hasAnyAssets(priorAssets || undefined) ||
+        !Array.isArray(existing.bancos) ||
+        existing.bancos.length === 0)
+    ) {
+      const carriedBanks = cloneCarriedForwardBanks(priorBanks, key);
+      const carriedAssets = cloneCarriedForwardAssets(
+        priorAssets || [],
+        carriedBanks,
+      );
+      return {
+        ...existing,
+        bancos: reconcileBanksWithAssets(carriedBanks, carriedAssets),
+        ativos: carriedAssets,
+      };
+    }
+    if (Array.isArray(existing.bancos) && existing.bancos.length > 0) {
+      const ativos = Array.isArray(existing.ativos) ? existing.ativos : [];
+      return {
+        ...existing,
+        ativos,
+      };
+    }
+    const fallbackBanks = cloneCarriedForwardBanks(
+      findTemplateBanksForPeriod(store.periods, key),
+      key,
+    );
+    const fallbackAssets = cloneCarriedForwardAssets(
+      findTemplateAssetsForPeriod(store.periods, key),
+      fallbackBanks,
+    );
+    return {
+      ...existing,
+      bancos: reconcileBanksWithAssets(fallbackBanks, fallbackAssets),
+      ativos: fallbackAssets,
+    };
   }
 
-  // Carry forward banks from nearest existing period or default template
-  const existingKeys = Object.keys(store.periods).sort();
-  let templateBanks: BankAccount[] = DEFAULT_BANKS;
-  if (existingKeys.length > 0) {
-    const latest = store.periods[existingKeys[existingKeys.length - 1]];
-    if (latest?.bancos?.length > 0) {
-      templateBanks = latest.bancos;
-    }
-  }
+  const templateBanks = findTemplateBanksForPeriod(store.periods, key);
+  const templateAssets = findTemplateAssetsForPeriod(store.periods, key);
+  const carriedBanks = cloneCarriedForwardBanks(templateBanks, key);
+  const carriedAssets = cloneCarriedForwardAssets(templateAssets, carriedBanks);
 
   return {
     periodoKey: key,
     ano,
     mes,
     lancamentos: [],
-    bancos: templateBanks.map((b) => ({
-      ...b,
-      id: generateId('bank'),
-    })),
+    bancos: reconcileBanksWithAssets(carriedBanks, carriedAssets),
+    ativos: carriedAssets,
+    bancosManualmenteEditados: false,
     metas: {},
   };
 }
@@ -568,14 +1053,97 @@ export interface BankHistoryPoint {
   liquidez: number;
 }
 
+export function resolveEffectivePeriodsChronological(
+  periods: Record<string, PeriodSnapshot>,
+  activeAno?: number,
+  activeMes?: number,
+): PeriodSnapshot[] {
+  const workingMap: Record<string, PeriodSnapshot> = { ...periods };
+  if (
+    typeof activeAno === 'number' &&
+    typeof activeMes === 'number' &&
+    activeMes >= 1 &&
+    activeMes <= 12
+  ) {
+    const activeKey = getPeriodKey(activeAno, activeMes);
+    if (!workingMap[activeKey]) {
+      const templateBanks = findTemplateBanksForPeriod(workingMap, activeKey);
+      const templateAssets = findTemplateAssetsForPeriod(workingMap, activeKey);
+      const carriedBanks = cloneCarriedForwardBanks(templateBanks, activeKey);
+      const carriedAssets = cloneCarriedForwardAssets(templateAssets, carriedBanks);
+      workingMap[activeKey] = {
+        periodoKey: activeKey,
+        ano: activeAno,
+        mes: activeMes,
+        lancamentos: [],
+        bancos: reconcileBanksWithAssets(carriedBanks, carriedAssets),
+        ativos: carriedAssets,
+        bancosManualmenteEditados: false,
+        metas: {},
+      };
+    }
+  }
+
+  const sorted = Object.values(workingMap).sort((a, b) =>
+    a.periodoKey.localeCompare(b.periodoKey),
+  );
+
+  let lastEffectiveBanks: BankAccount[] | null = null;
+  let lastEffectiveAssets: BankAssetItem[] = [];
+  return sorted.map((snap) => {
+    const hasBanks = Array.isArray(snap.bancos) && snap.bancos.length > 0;
+    const snapAssets = Array.isArray(snap.ativos) ? snap.ativos : [];
+    const manualOrNonZero =
+      isPeriodBankSnapshotManual(snap) ||
+      hasPermanentBankBalances(snap.bancos) ||
+      hasAnyAssets(snapAssets);
+
+    let effectiveBanks: BankAccount[];
+    let effectiveAssets: BankAssetItem[];
+    if (hasBanks && (manualOrNonZero || !lastEffectiveBanks)) {
+      effectiveAssets = snapAssets;
+      effectiveBanks =
+        effectiveAssets.length > 0
+          ? reconcileBanksWithAssets(snap.bancos, effectiveAssets)
+          : snap.bancos;
+      if (manualOrNonZero || !lastEffectiveBanks) {
+        lastEffectiveBanks = effectiveBanks;
+        lastEffectiveAssets = effectiveAssets;
+      }
+    } else if (lastEffectiveBanks) {
+      const carriedBanks = cloneCarriedForwardBanks(
+        lastEffectiveBanks,
+        snap.periodoKey,
+      );
+      effectiveAssets = cloneCarriedForwardAssets(lastEffectiveAssets, carriedBanks);
+      effectiveBanks = reconcileBanksWithAssets(carriedBanks, effectiveAssets);
+    } else {
+      effectiveBanks = snap.bancos || [];
+      effectiveAssets = snapAssets;
+    }
+
+    return {
+      ...snap,
+      bancos: effectiveBanks,
+      ativos: effectiveAssets,
+    };
+  });
+}
+
 export function computeBankHistory(
   periods: Record<string, PeriodSnapshot>,
+  cartoes: CreditCardConfig[] = [],
+  activeAno?: number,
+  activeMes?: number,
 ): BankHistoryPoint[] {
-  return Object.values(periods)
+  return resolveEffectivePeriodsChronological(periods, activeAno, activeMes)
     .filter((snap) => Array.isArray(snap.bancos) && snap.bancos.length > 0)
-    .sort((a, b) => a.periodoKey.localeCompare(b.periodoKey))
     .map((snap) => {
-      const consolidated = computeConsolidatedBanks(snap.bancos);
+      const consolidated = computeConsolidatedBanks(
+        snap.bancos,
+        snap.lancamentos || [],
+        cartoes,
+      );
       return {
         periodoKey: snap.periodoKey,
         ano: snap.ano,
@@ -585,6 +1153,105 @@ export function computeBankHistory(
         liquidez: consolidated.totalLiquidez,
       };
     });
+}
+
+export interface AnnualBankInvestmentsResult {
+  months: Array<number | null>; // length 12, null when before any tracked period
+  latestValue: number | null;
+  hasData: boolean;
+}
+
+export function computeAnnualBankInvestments(
+  periods: Record<string, PeriodSnapshot>,
+  ano: number,
+  activeAno?: number,
+  activeMes?: number,
+): AnnualBankInvestmentsResult {
+  const resolved = resolveEffectivePeriodsChronological(
+    periods,
+    activeAno,
+    activeMes,
+  );
+  const byKey = new Map<string, number>();
+  let firstTrackedKey: string | null = null;
+  let latestTrackedKey: string | null = null;
+
+  for (const snap of resolved) {
+    const totalInv = snap.bancos.reduce(
+      (sum, b) => sum + (b.investimentos || 0) + (b.criptomoedas || 0),
+      0,
+    );
+    const hasTracked =
+      isPeriodBankSnapshotManual(snap) ||
+      hasPermanentBankBalances(snap.bancos) ||
+      totalInv > 0 ||
+      firstTrackedKey !== null;
+
+    if (hasTracked && (totalInv > 0 || isPeriodBankSnapshotManual(snap) || firstTrackedKey !== null)) {
+      if (!firstTrackedKey && (totalInv > 0 || isPeriodBankSnapshotManual(snap))) {
+        firstTrackedKey = snap.periodoKey;
+      }
+      if (firstTrackedKey) {
+        byKey.set(snap.periodoKey, totalInv);
+        latestTrackedKey = snap.periodoKey;
+      }
+    }
+  }
+
+  if (!firstTrackedKey) {
+    return {
+      months: Array(12).fill(null),
+      latestValue: null,
+      hasData: false,
+    };
+  }
+
+  const activeKey =
+    typeof activeAno === 'number' && typeof activeMes === 'number'
+      ? getPeriodKey(activeAno, activeMes)
+      : null;
+  const upperBoundKey =
+    activeKey && (!latestTrackedKey || activeKey > latestTrackedKey)
+      ? activeKey
+      : latestTrackedKey;
+
+  const months: Array<number | null> = Array(12).fill(null);
+  let carryValue: number | null = null;
+
+  // Seed carryValue from the latest tracked period prior to this year
+  for (const snap of resolved) {
+    if (snap.ano < ano && byKey.has(snap.periodoKey)) {
+      carryValue = byKey.get(snap.periodoKey)!;
+    }
+  }
+
+  for (let m = 1; m <= 12; m++) {
+    const key = getPeriodKey(ano, m);
+    if (byKey.has(key)) {
+      carryValue = byKey.get(key)!;
+      months[m - 1] = carryValue;
+    } else if (
+      carryValue !== null &&
+      key >= firstTrackedKey &&
+      (!upperBoundKey || key <= upperBoundKey)
+    ) {
+      months[m - 1] = carryValue;
+    }
+  }
+
+  let latestValue: number | null = null;
+  for (let i = 11; i >= 0; i--) {
+    if (months[i] !== null) {
+      latestValue = months[i];
+      break;
+    }
+  }
+
+  return {
+    months,
+    latestValue,
+    hasData: months.some((v) => v !== null),
+  };
 }
 
 export function normalizeAndMigrateStore(
@@ -652,7 +1319,7 @@ export function normalizeAndMigrateStore(
       sortedLancamentos.some((t, idx) => t.id !== rawLancamentos[idx]?.id);
     if (orderChanged) changed = true;
 
-    const nextBancos: BankAccount[] = (
+    const nextBancosRaw: BankAccount[] = (
       Array.isArray(snap.bancos) ? snap.bancos : []
     ).map((bank) => {
       const id = bank.id || generateId('bank');
@@ -661,13 +1328,50 @@ export function normalizeAndMigrateStore(
       return { ...bank, id, updatedAt };
     });
 
+    const seenAssetIds = new Set<string>();
+    const nextAtivos: BankAssetItem[] = [];
+    if (Array.isArray(snap.ativos)) {
+      for (const rawAsset of snap.ativos) {
+        if (!rawAsset || typeof rawAsset !== 'object') continue;
+        const matchedBank = nextBancosRaw.find(
+          (b) =>
+            b.id === rawAsset.bancoId ||
+            normalizeMatchText(b.nome) === normalizeMatchText(rawAsset.bancoNome),
+        );
+        const sanitized = sanitizeBankAssetItem(rawAsset, matchedBank, migrationIso);
+        if (seenAssetIds.has(sanitized.id)) {
+          changed = true;
+          continue;
+        }
+        seenAssetIds.add(sanitized.id);
+        if (
+          sanitized.id !== rawAsset.id ||
+          sanitized.updatedAt !== rawAsset.updatedAt ||
+          sanitized.bancoId !== rawAsset.bancoId
+        ) {
+          changed = true;
+        }
+        nextAtivos.push(sanitized);
+      }
+    }
+
+    const nextBancos =
+      nextAtivos.length > 0
+        ? reconcileBanksWithAssets(nextBancosRaw, nextAtivos)
+        : nextBancosRaw;
+
     nextPeriods[key] = {
       ...snap,
       lancamentos: sortedLancamentos,
       bancos: nextBancos,
+      ...(Array.isArray(snap.ativos) ? { ativos: nextAtivos } : {}),
       metas: snap.metas || {},
     };
   }
+
+  const nextMarketCache = store.marketCache
+    ? sanitizeMarketRatesCache(store.marketCache)
+    : undefined;
 
   return {
     store: changed
@@ -677,6 +1381,7 @@ export function normalizeAndMigrateStore(
           periods: nextPeriods,
           categorias: nextCategories,
           cartoes: nextCartoes,
+          ...(nextMarketCache ? { marketCache: nextMarketCache } : {}),
         }
       : store,
     changed,
@@ -687,8 +1392,10 @@ export function buildPeriodExportPayload(
   snapshot: PeriodSnapshot,
   categorias: CategoryConfig[] = [],
   cartoes: CreditCardConfig[] = [],
+  marketCache?: MarketRatesCache,
 ): PeriodExportPayload {
   const exportedAt = new Date().toISOString();
+  const snapshotAssets = Array.isArray(snapshot.ativos) ? snapshot.ativos : [];
   return {
     schemaVersion: '1.0',
     appVersion: '3.10',
@@ -715,6 +1422,10 @@ export function buildPeriodExportPayload(
       id: b.id || generateId('bank'),
       updatedAt: b.updatedAt || exportedAt,
     })),
+    ativos: snapshotAssets.map((a) => ({
+      ...a,
+      updatedAt: a.updatedAt || exportedAt,
+    })),
     categorias: categorias.map((c) => ({
       ...c,
       id: c.id || generateId('cat'),
@@ -726,6 +1437,7 @@ export function buildPeriodExportPayload(
       updatedAt: c.updatedAt || exportedAt,
     })),
     metas: snapshot.metas,
+    ...(marketCache ? { marketCache: sanitizeMarketRatesCache(marketCache) } : {}),
   };
 }
 
@@ -741,6 +1453,7 @@ export function buildFullBackupExportPayload(
       ...snap,
       lancamentos: snap.lancamentos.map((tx) => ({ ...tx })),
       bancos: snap.bancos.map((b) => ({ ...b })),
+      ativos: (snap.ativos || []).map((a) => ({ ...a })),
       metas: { ...(snap.metas || {}) },
     };
   }
@@ -761,6 +1474,9 @@ export function buildFullBackupExportPayload(
     titulares: [...normalized.titulares],
     formasPagamento: [...normalized.formasPagamento],
     cartoes: normalized.cartoes.map((c) => ({ ...c })),
+    ...(normalized.marketCache
+      ? { marketCache: sanitizeMarketRatesCache(normalized.marketCache) }
+      : {}),
   };
 }
 
@@ -790,11 +1506,13 @@ interface LegacyOrStandardImportPayload {
   transacoes?: Array<Transaction & { banco?: string }>;
   lancamentos?: Array<Transaction & { banco?: string }>;
   bancos?: BankAccount[];
+  ativos?: BankAssetItem[];
   categorias?: CategoryConfig[];
   titulares?: string[];
   formasPagamento?: string[];
   cartoes?: CreditCardConfig[];
   metas?: PeriodSnapshot['metas'];
+  marketCache?: MarketRatesCache;
 }
 
 function parsePeriodoField(
@@ -969,6 +1687,58 @@ function mergeBanksSnapshot(
   return result;
 }
 
+function mergeAssetsSnapshot(
+  existingAssets: BankAssetItem[] | undefined,
+  incomingAssets: BankAssetItem[] | undefined,
+  mergedBanks: BankAccount[],
+  nowIso: string,
+): BankAssetItem[] {
+  const result: BankAssetItem[] = (existingAssets || []).map((a) => ({ ...a }));
+  if (!Array.isArray(incomingAssets) || incomingAssets.length === 0) {
+    return result;
+  }
+
+  for (const imp of incomingAssets) {
+    if (!imp || typeof imp !== 'object' || typeof imp.nome !== 'string') continue;
+
+    const matchedBank =
+      mergedBanks.find(
+        (b) =>
+          b.id === imp.bancoId ||
+          (imp.bancoNome &&
+            normalizeMatchText(b.nome) === normalizeMatchText(imp.bancoNome)),
+      ) || mergedBanks[0];
+
+    const sanitizedImp = sanitizeBankAssetItem(imp, matchedBank, nowIso);
+    const impNomeNorm = normalizeMatchText(sanitizedImp.nome);
+    const impBankNorm = normalizeMatchText(sanitizedImp.bancoNome);
+
+    const existingIdx = result.findIndex(
+      (a) =>
+        (sanitizedImp.id && a.id === sanitizedImp.id) ||
+        (normalizeMatchText(a.nome) === impNomeNorm &&
+          normalizeMatchText(a.bancoNome) === impBankNorm &&
+          a.categoriaAtivo === sanitizedImp.categoriaAtivo),
+    );
+
+    if (existingIdx === -1) {
+      result.push(sanitizedImp);
+    } else {
+      const existingAsset = result[existingIdx];
+      const impTs = toTimestampMs(imp.updatedAt);
+      const curTs = toTimestampMs(existingAsset.updatedAt);
+      if (impTs > curTs) {
+        result[existingIdx] = {
+          ...sanitizedImp,
+          id: existingAsset.id,
+        };
+      }
+    }
+  }
+
+  return result;
+}
+
 /**
  * Parses one or multiple JSON file payloads (single-period exports, legacy files,
  * or full multi-period backups) and performs smart ID + updatedAt merge into the
@@ -981,6 +1751,9 @@ export function parseAndMergeImportedPayloads(
   const nowIso = new Date().toISOString();
   const nextPeriods: Record<string, PeriodSnapshot> = {};
   const globalTxPeriodById = new Map<string, string>();
+  let nextMarketCache = currentStore.marketCache
+    ? sanitizeMarketRatesCache(currentStore.marketCache)
+    : undefined;
 
   for (const [pKey, snap] of Object.entries(currentStore.periods)) {
     const clonedTxs = (snap.lancamentos || []).map((t) => {
@@ -1003,6 +1776,7 @@ export function parseAndMergeImportedPayloads(
       ...snap,
       lancamentos: clonedTxs,
       bancos: (snap.bancos || []).map((b) => ({ ...b })),
+      ativos: (snap.ativos || []).map((a) => ({ ...a })),
       metas: { ...(snap.metas || {}) },
     };
   }
@@ -1053,28 +1827,66 @@ export function parseAndMergeImportedPayloads(
     mes: number;
     rawTransactions: Array<Transaction & { banco?: string }>;
     bancos?: BankAccount[];
+    ativos?: BankAssetItem[];
+    bancosManualmenteEditados?: boolean;
     metas?: PeriodSnapshot['metas'];
   }) => {
     const { ano, mes, rawTransactions } = chunk;
     const chunkPeriodoKey = getPeriodKey(ano, mes);
     importedPeriodsSet.add(chunkPeriodoKey);
+    const hasIncomingBanks = Array.isArray(chunk.bancos) && chunk.bancos.length > 0;
+    const hasIncomingAssets = Array.isArray(chunk.ativos) && chunk.ativos.length > 0;
+    const incomingBanksManual =
+      chunk.bancosManualmenteEditados === true ||
+      hasIncomingAssets ||
+      (hasIncomingBanks && hasAnyNonZeroBankBalance(chunk.bancos));
 
     if (!nextPeriods[chunkPeriodoKey]) {
+      const baseBanks = hasIncomingBanks
+        ? mergeBanksSnapshot(undefined, chunk.bancos)
+        : cloneCarriedForwardBanks(
+            findTemplateBanksForPeriod(nextPeriods, chunkPeriodoKey),
+            chunkPeriodoKey,
+          );
+      const baseAssets = hasIncomingAssets
+        ? mergeAssetsSnapshot(undefined, chunk.ativos, baseBanks, nowIso)
+        : cloneCarriedForwardAssets(
+            findTemplateAssetsForPeriod(nextPeriods, chunkPeriodoKey),
+            baseBanks,
+          );
       nextPeriods[chunkPeriodoKey] = {
         periodoKey: chunkPeriodoKey,
         ano,
         mes,
         lancamentos: [],
-        bancos: mergeBanksSnapshot(undefined, chunk.bancos),
+        bancos:
+          baseAssets.length > 0
+            ? reconcileBanksWithAssets(baseBanks, baseAssets)
+            : baseBanks,
+        ativos: baseAssets,
+        bancosManualmenteEditados: incomingBanksManual,
         metas: chunk.metas ? { ...chunk.metas } : {},
       };
     } else {
+      const existingSnap = nextPeriods[chunkPeriodoKey];
+      const mergedBanks = hasIncomingBanks
+        ? mergeBanksSnapshot(existingSnap.bancos, chunk.bancos)
+        : existingSnap.bancos;
+      const mergedAssets = hasIncomingAssets
+        ? mergeAssetsSnapshot(existingSnap.ativos, chunk.ativos, mergedBanks, nowIso)
+        : existingSnap.ativos || [];
       nextPeriods[chunkPeriodoKey] = {
-        ...nextPeriods[chunkPeriodoKey],
-        bancos: mergeBanksSnapshot(nextPeriods[chunkPeriodoKey].bancos, chunk.bancos),
+        ...existingSnap,
+        bancos:
+          mergedAssets.length > 0
+            ? reconcileBanksWithAssets(mergedBanks, mergedAssets)
+            : mergedBanks,
+        ativos: mergedAssets,
+        bancosManualmenteEditados:
+          existingSnap.bancosManualmenteEditados === true || incomingBanksManual,
         metas: chunk.metas
-          ? { ...nextPeriods[chunkPeriodoKey].metas, ...chunk.metas }
-          : nextPeriods[chunkPeriodoKey].metas,
+          ? { ...existingSnap.metas, ...chunk.metas }
+          : existingSnap.metas,
       };
     }
 
@@ -1161,12 +1973,27 @@ export function parseAndMergeImportedPayloads(
       importedTransactionsCount += 1;
 
       if (!nextPeriods[targetKey]) {
+        const baseBanks = hasIncomingBanks
+          ? mergeBanksSnapshot(undefined, chunk.bancos)
+          : cloneCarriedForwardBanks(
+              findTemplateBanksForPeriod(nextPeriods, targetKey),
+              targetKey,
+            );
+        const baseAssets = cloneCarriedForwardAssets(
+          findTemplateAssetsForPeriod(nextPeriods, targetKey),
+          baseBanks,
+        );
         nextPeriods[targetKey] = {
           periodoKey: targetKey,
           ano: txAno,
           mes: txMes,
           lancamentos: [],
-          bancos: mergeBanksSnapshot(undefined, chunk.bancos),
+          bancos:
+            baseAssets.length > 0
+              ? reconcileBanksWithAssets(baseBanks, baseAssets)
+              : baseBanks,
+          ativos: baseAssets,
+          bancosManualmenteEditados: incomingBanksManual,
           metas: {},
         };
       }
@@ -1240,6 +2067,12 @@ export function parseAndMergeImportedPayloads(
       if (Array.isArray(parsed.formasPagamento)) {
         for (const f of parsed.formasPagamento) addFormaUnique(f);
       }
+      if (parsed.marketCache) {
+        nextMarketCache = mergeMarketRatesCaches(
+          nextMarketCache,
+          parsed.marketCache,
+        );
+      }
 
       // Case 1: Full backup payload (exportType === 'full' or periods dictionary)
       if (
@@ -1270,6 +2103,8 @@ export function parseAndMergeImportedPayloads(
             mes: periodInfo.mes,
             rawTransactions: rawTxs,
             bancos: snap.bancos,
+            ativos: snap.ativos,
+            bancosManualmenteEditados: snap.bancosManualmenteEditados,
             metas: snap.metas,
           });
         }
@@ -1296,6 +2131,7 @@ export function parseAndMergeImportedPayloads(
         mes: periodInfo.mes,
         rawTransactions,
         bancos: parsed.bancos,
+        ativos: parsed.ativos,
         metas: parsed.metas,
       });
     } catch {
@@ -1332,6 +2168,7 @@ export function parseAndMergeImportedPayloads(
       titulares: Array.from(nextTitularesMap.values()),
       formasPagamento: Array.from(nextFormasMap.values()),
       cartoes: nextCartoes,
+      ...(nextMarketCache ? { marketCache: nextMarketCache } : {}),
     },
     importedPeriods,
     importedTransactionsCount,
@@ -1413,6 +2250,8 @@ export function resetStoreForFreshStart(store: FinanceStore): FinanceStore {
         mes: store.activeMes,
         lancamentos: [],
         bancos: zeroedActiveBanks,
+        ativos: [],
+        bancosManualmenteEditados: true,
         metas: {},
       },
     },
