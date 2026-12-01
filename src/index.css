@@ -749,17 +749,6 @@
   box-shadow: 0 0 0 2px rgba(246, 213, 121, 0.38);
 }
 
-[data-theme="vibrant-gold-green-blue"] .app-top-header nav[aria-label="Navegação principal"] button {
-  color: #E7DAC7;
-}
-
-[data-theme="vibrant-gold-green-blue"] .app-top-header nav[aria-label="Navegação principal"] button:hover {
-  color: #F6D579;
-}
-
-[data-theme="vibrant-gold-green-blue"] .app-top-header nav[aria-label="Navegação principal"] button[aria-current="page"] {
-  color: #FFFDF9;
-}
 
 [data-theme="vibrant-gold-green-blue"] .app-top-header .app-theme-pill {
   background-color: #3D2E27;
@@ -898,17 +887,6 @@
   box-shadow: 0 0 0 2px rgba(168, 196, 236, 0.45);
 }
 
-[data-theme="clean-light"] .app-top-header nav[aria-label="Navegação principal"] button {
-  color: #C7D8F2;
-}
-
-[data-theme="clean-light"] .app-top-header nav[aria-label="Navegação principal"] button:hover {
-  color: #A8C4EC;
-}
-
-[data-theme="clean-light"] .app-top-header nav[aria-label="Navegação principal"] button[aria-current="page"] {
-  color: #FFFFFF;
-}
 
 [data-theme="clean-light"] .app-top-header .app-theme-pill {
   background-color: #06457F;
@@ -1047,17 +1025,6 @@
   box-shadow: 0 0 0 2px rgba(196, 174, 244, 0.45);
 }
 
-[data-theme="electric-contrast-light"] .app-top-header nav[aria-label="Navegação principal"] button {
-  color: #DDD2FA;
-}
-
-[data-theme="electric-contrast-light"] .app-top-header nav[aria-label="Navegação principal"] button:hover {
-  color: #DCCE40;
-}
-
-[data-theme="electric-contrast-light"] .app-top-header nav[aria-label="Navegação principal"] button[aria-current="page"] {
-  color: #FFFFFF;
-}
 
 [data-theme="electric-contrast-light"] .app-top-header .app-theme-pill {
   background-color: #472F5B;
@@ -1196,17 +1163,6 @@
   box-shadow: 0 0 0 2px rgba(246, 80, 189, 0.45);
 }
 
-[data-theme="executive-vibrant-light"] .app-top-header nav[aria-label="Navegação principal"] button {
-  color: #D7E5DE;
-}
-
-[data-theme="executive-vibrant-light"] .app-top-header nav[aria-label="Navegação principal"] button:hover {
-  color: #8DF688;
-}
-
-[data-theme="executive-vibrant-light"] .app-top-header nav[aria-label="Navegação principal"] button[aria-current="page"] {
-  color: #FFFFFF;
-}
 
 [data-theme="executive-vibrant-light"] .app-top-header .app-theme-pill {
   background-color: #562F54;
@@ -1363,17 +1319,6 @@
   box-shadow: 0 0 8px rgba(192, 74, 255, 0.65), 0 0 0 2px rgba(36, 174, 255, 0.50);
 }
 
-[data-theme="festive-eve"] .app-top-header nav[aria-label="Navegação principal"] button {
-  color: #A5DCFF;
-}
-
-[data-theme="festive-eve"] .app-top-header nav[aria-label="Navegação principal"] button:hover {
-  color: #24AEFF;
-}
-
-[data-theme="festive-eve"] .app-top-header nav[aria-label="Navegação principal"] button[aria-current="page"] {
-  color: #FFFFFF;
-}
 
 [data-theme="festive-eve"] .app-top-header .app-theme-pill {
   background-color: #1B174D;
@@ -1524,17 +1469,6 @@
   box-shadow: 0 0 0 2px rgba(13, 202, 240, 0.45);
 }
 
-[data-theme="corona-dark"] .app-top-header nav[aria-label="Navegação principal"] button {
-  color: #CBD5E1;
-}
-
-[data-theme="corona-dark"] .app-top-header nav[aria-label="Navegação principal"] button:hover {
-  color: #0DCAF0;
-}
-
-[data-theme="corona-dark"] .app-top-header nav[aria-label="Navegação principal"] button[aria-current="page"] {
-  color: #FFFFFF;
-}
 
 [data-theme="corona-dark"] .app-top-header .app-theme-pill {
   background-color: #222633;

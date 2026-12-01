@@ -211,8 +211,16 @@ export function maskBRDateInput(raw: string): string {
   return `${digits.slice(0, 2)}/${digits.slice(2, 4)}/${digits.slice(4)}`;
 }
 
+export function getTodayBRDate(now = new Date()): string {
+  const d = String(now.getDate()).padStart(2, '0');
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const y = now.getFullYear();
+  return `${d}/${m}/${y}`;
+}
+
 export function getDefaultDateForPeriod(ano: number, mes: number, dia = 1): string {
-  const d = String(Math.min(Math.max(dia, 1), 28)).padStart(2, '0');
+  const maxDay = new Date(ano, mes, 0).getDate();
+  const d = String(Math.min(Math.max(dia, 1), maxDay)).padStart(2, '0');
   const m = String(mes).padStart(2, '0');
   return `${d}/${m}/${ano}`;
 }

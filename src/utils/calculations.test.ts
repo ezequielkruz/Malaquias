@@ -28,7 +28,9 @@ import {
   computeDeterministicTransactionId,
   formatBRL,
   formatFullBackupFilename,
+  getDefaultDateForPeriod,
   getPeriodKey,
+  getTodayBRDate,
   maskBRDateInput,
   parseBRDate,
   parseCurrencyMaskInput,
@@ -1336,6 +1338,14 @@ test('sortTransactionsByDate supports DD/MM/YYYY and YYYY-MM-DD, tie-breaks stab
     ['25/11/2026', '26/11/2026', '27/11/2026', '28/11/2026', '29/11/2026'],
   );
 });
+
+test('getTodayBRDate formats actual local device date without clamping day 29-31', () => {
+  assert.equal(getTodayBRDate(new Date(2026, 10, 30, 23, 45)), '30/11/2026');
+  assert.equal(getTodayBRDate(new Date(2026, 11, 31, 0, 5)), '31/12/2026');
+  assert.equal(getDefaultDateForPeriod(2026, 11, 30), '30/11/2026');
+  assert.equal(getDefaultDateForPeriod(2026, 2, 31), '28/02/2026');
+});
+
 
 
 

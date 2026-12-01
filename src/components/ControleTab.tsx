@@ -15,7 +15,7 @@ import {
 import {
   formatBRL,
   formatPeriodLabel,
-  getDefaultDateForPeriod,
+  getTodayBRDate,
   maskBRDateInput,
   MONTH_ABBR,
   parseBRDate,
@@ -64,9 +64,8 @@ export const ControleTab: React.FC<ControleTabProps> = ({
   const defaultDespesaCat =
     categories.find((c) => c.tipo === 'DESPESA') || categories[0];
 
-  const [newData, setNewData] = useState(() =>
-    getDefaultDateForPeriod(ano, mes, new Date().getDate()),
-  );
+  const [newData, setNewData] = useState(() => getTodayBRDate());
+  const lastAutoDateRef = React.useRef(newData);
   const [newTipo, setNewTipo] = useState<TransactionType>('DESPESA');
   const [newCat, setNewCat] = useState(defaultDespesaCat?.nome || 'ALIMENTAÇÃO');
   const [newDesc, setNewDesc] = useState(
@@ -84,8 +83,24 @@ export const ControleTab: React.FC<ControleTabProps> = ({
   const [editDraft, setEditDraft] = useState<Omit<Transaction, 'id'> | null>(null);
 
   React.useEffect(() => {
-    setNewData(getDefaultDateForPeriod(ano, mes, 15));
-  }, [ano, mes]);
+    const syncIfNewDay = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      const today = getTodayBRDate();
+      setNewData((prev) => {
+        if (prev === lastAutoDateRef.current) {
+          lastAutoDateRef.current = today;
+          return today;
+        }
+        return prev;
+      });
+    };
+    window.addEventListener('focus', syncIfNewDay);
+    document.addEventListener('visibilitychange', syncIfNewDay);
+    return () => {
+      window.removeEventListener('focus', syncIfNewDay);
+      document.removeEventListener('visibilitychange', syncIfNewDay);
+    };
+  }, []);
 
   const getCatsForType = (tipo: TransactionType) =>
     categories.filter((c) => c.tipo === tipo);
@@ -140,6 +155,9 @@ export const ControleTab: React.FC<ControleTabProps> = ({
       titular: newTitular,
     });
 
+    const today = getTodayBRDate();
+    lastAutoDateRef.current = today;
+    setNewData(today);
     setNewValor(0);
     setNewObs('');
     setShowMobileQuickAdd(false);
@@ -257,7 +275,19 @@ export const ControleTab: React.FC<ControleTabProps> = ({
         <div className="flex flex-col sm:flex-row gap-2 w-full sm:w-auto">
           <button
             type="button"
-            onClick={() => setShowMobileQuickAdd((v) => !v)}
+            onClick={() =>
+              setShowMobileQuickAdd((v) => {
+                const next = !v;
+                if (next) {
+                  const today = getTodayBRDate();
+                  if (newData === lastAutoDateRef.current) {
+                    lastAutoDateRef.current = today;
+                    setNewData(today);
+                  }
+                }
+                return next;
+              })
+            }
             className="md:hidden w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg border-[1.5px] border-[var(--card-gold-border)] bg-[var(--card-gold-bg)] text-[var(--text-primary)] text-sm font-semibold transition-colors cursor-pointer"
           >
             <Plus className="w-4 h-4 text-[var(--accent-gold)]" aria-hidden="true" />

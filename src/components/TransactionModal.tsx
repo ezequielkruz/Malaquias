@@ -24,7 +24,7 @@ import {
 } from '../utils/calculations';
 import {
   formatBRL,
-  getDefaultDateForPeriod,
+  getTodayBRDate,
   maskBRDateInput,
   MONTH_ABBR,
   parseBRDate,
@@ -495,6 +495,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
       const defaultTipo: TransactionType = 'DESPESA';
       const defaultCat =
         categories.find((c) => c.tipo === defaultTipo) || categories[0];
+      setData(getTodayBRDate());
       setTipo(defaultTipo);
       setCategoria(defaultCat?.nome || 'ALIMENTAÇÃO');
       setDescricao(defaultCat?.subcategorias[0] || 'Outros');
@@ -559,7 +560,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
       const defaultTipo: TransactionType = 'DESPESA';
       const defaultCat =
         categories.find((c) => c.tipo === defaultTipo) || categories[0];
-      setData(getDefaultDateForPeriod(activeAno, activeMes, new Date().getDate()));
+      setData(getTodayBRDate());
       setTipo(defaultTipo);
       setCategoria(defaultCat?.nome || 'ALIMENTAÇÃO');
       setDescricao(defaultCat?.subcategorias[0] || 'Outros');
@@ -635,9 +636,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
       return null;
     }
     return buildInstallmentPlan({
-      data: parsedDate.isValid
-        ? data
-        : getDefaultDateForPeriod(activeAno, activeMes, 1),
+      data: parsedDate.isValid ? data : getTodayBRDate(),
       tipo,
       categoria: selectedCatObj?.nome || categoria,
       descricao,

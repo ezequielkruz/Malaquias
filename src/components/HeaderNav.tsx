@@ -1,10 +1,12 @@
-import React, { useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Archive,
   ArrowLeftRight,
   CalendarRange,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Database,
   Download,
   Landmark,
   Mic,
@@ -67,6 +69,34 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
   onChangeTheme,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const dataMenuRef = useRef<HTMLDivElement>(null);
+  const [isDataMenuOpen, setIsDataMenuOpen] = useState(false);
+
+  useEffect(() => {
+    if (!isDataMenuOpen) return;
+
+    const handlePointerDown = (event: MouseEvent | TouchEvent) => {
+      const target = event.target as Node | null;
+      if (dataMenuRef.current && target && !dataMenuRef.current.contains(target)) {
+        setIsDataMenuOpen(false);
+      }
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setIsDataMenuOpen(false);
+      }
+    };
+
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('touchstart', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('touchstart', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isDataMenuOpen]);
 
   const handlePrevMonth = () => {
     if (activeMes === 1) {
@@ -95,7 +125,7 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
   return (
     <>
       <header className="app-top-header border-b border-[var(--border-subtle)] bg-[var(--bg-header)] transition-colors">
-        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-3 lg:py-0 lg:h-16 flex flex-wrap lg:flex-nowrap items-center justify-between gap-3 lg:gap-4">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-3 lg:py-2 lg:min-h-[68px] flex flex-wrap lg:flex-nowrap items-center justify-between gap-3 lg:gap-4">
           {/* Zone 1: Brand Title */}
           <div className="flex items-center gap-2 whitespace-nowrap shrink-0">
             <span
@@ -107,30 +137,41 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
             </span>
           </div>
 
-          {/* Zone 2: Primary Tabs (Desktop) */}
+          {/* Zone 2: Primary Tabs (Desktop - Icon above Label, matching Mobile cards) */}
           <nav
             aria-label="Navegação principal"
-            className="hidden lg:flex items-center gap-3 xl:gap-4 2xl:gap-5"
+            className="hidden lg:flex items-center gap-1.5 xl:gap-2"
           >
             {TABS.map((tab) => {
               const isActive = activeTab === tab.id;
+              const TabIcon = tab.Icon;
               return (
                 <button
                   key={tab.id}
                   type="button"
                   onClick={() => onSelectTab(tab.id)}
+                  aria-label={tab.label}
+                  title={tab.label}
                   aria-current={isActive ? 'page' : undefined}
-                  className={`relative py-5 text-xs xl:text-[13px] 2xl:text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none ${
+                  className={`app-nav-tab app-mobile-tab relative min-w-[68px] xl:min-w-[78px] min-h-[50px] px-2.5 xl:px-3 py-1.5 rounded-lg border-[1.5px] flex flex-col items-center justify-center gap-0.5 text-center transition-all shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-underline)] ${
                     isActive
-                      ? 'text-[var(--text-primary)] font-semibold'
-                      : 'text-[var(--text-muted)] hover:text-[var(--accent-blue)]'
+                      ? 'border-[var(--card-gold-border)] bg-[var(--card-gold-bg)] text-[var(--text-primary)] font-bold [box-shadow:var(--card-shadow)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] font-medium hover:bg-[var(--bg-surface-hover)]'
                   }`}
                 >
-                  {tab.label}
+                  <TabIcon
+                    className={`w-4 h-4 shrink-0 ${
+                      isActive ? 'text-[var(--accent-gold)]' : 'text-[var(--accent-blue)]'
+                    }`}
+                    aria-hidden={true}
+                  />
+                  <span className="text-[11px] leading-tight tracking-tight whitespace-nowrap">
+                    {tab.mobileLabel}
+                  </span>
                   {isActive && (
                     <span
                       aria-hidden="true"
-                      className="absolute bottom-0 left-0 right-0 h-[3px] rounded-t bg-[var(--accent-underline)]"
+                      className="absolute bottom-0 left-2 right-2 h-[3px] rounded-t bg-[var(--accent-underline)]"
                     />
                   )}
                 </button>
@@ -189,7 +230,7 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
           </div>
         </div>
 
-        {/* Mobile/Tablet Touch-Friendly Icon + Label Grid Navigation (min 48px touch target, zero accidental cutoffs) */}
+        {/* Mobile/Tablet Touch-Friendly Icon + Label Grid Navigation */}
         <nav
           aria-label="Navegação móvel"
           className="app-mobile-nav lg:hidden border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 px-2.5 sm:px-6 py-2"
@@ -205,7 +246,7 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
                   onClick={() => onSelectTab(tab.id)}
                   aria-label={tab.label}
                   aria-current={isActive ? 'page' : undefined}
-                  className={`app-mobile-tab relative min-h-[52px] sm:min-h-[46px] px-1 sm:px-2.5 py-1.5 rounded-lg border-[1.5px] flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 text-center transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-underline)] ${
+                  className={`app-nav-tab app-mobile-tab relative min-h-[52px] sm:min-h-[46px] px-1 sm:px-2.5 py-1.5 rounded-lg border-[1.5px] flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 text-center transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-underline)] ${
                     isActive
                       ? 'border-[var(--card-gold-border)] bg-[var(--card-gold-bg)] text-[var(--text-primary)] font-bold [box-shadow:var(--card-shadow)]'
                       : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] font-medium hover:bg-[var(--bg-surface-hover)]'
@@ -234,13 +275,14 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
         </nav>
       </header>
 
-      {/* Workspace Period & JSON Portability Bar */}
+      {/* Workspace Period & Compact Data Dropdown Bar */}
       <div className="app-period-bar border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] transition-colors">
-        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-3 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-2.5 flex items-center justify-between gap-2 sm:gap-3">
           {/* Active Period Controls */}
-          <div className="flex items-center justify-between sm:justify-start gap-3">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <span className="text-xs font-bold text-[var(--accent-blue)] whitespace-nowrap">
-              Período Ativo
+              <span className="sm:hidden">Período</span>
+              <span className="hidden sm:inline">Período Ativo</span>
             </span>
             <div className="flex items-center border-[1.5px] border-[var(--border-strong)] rounded-lg bg-[var(--bg-surface)] overflow-hidden">
               <button
@@ -261,7 +303,7 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
                 onChange={(e) =>
                   onChangePeriod(activeAno, Number(e.target.value))
                 }
-                className="bg-transparent text-sm font-semibold text-[var(--text-primary)] px-2 py-1.5 focus:outline-none cursor-pointer"
+                className="bg-transparent text-xs sm:text-sm font-semibold text-[var(--text-primary)] px-1.5 sm:px-2 py-1.5 focus:outline-none cursor-pointer"
               >
                 {MONTH_ABBR.map((abbr, idx) => (
                   <option key={abbr} value={idx + 1}>
@@ -281,7 +323,7 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
                 onChange={(e) =>
                   onChangePeriod(Number(e.target.value), activeMes)
                 }
-                className="bg-transparent text-sm font-semibold text-[var(--text-primary)] px-2 py-1.5 font-mono-nums focus:outline-none cursor-pointer"
+                className="bg-transparent text-xs sm:text-sm font-semibold text-[var(--text-primary)] px-1.5 sm:px-2 py-1.5 font-mono-nums focus:outline-none cursor-pointer"
               >
                 {availableYears.map((yr) => (
                   <option key={yr} value={yr}>
@@ -301,32 +343,8 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
             </div>
           </div>
 
-          {/* JSON Export, Full Backup, Multi-File Import & Reset / Modo Amigo */}
-          <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center lg:justify-end gap-2 w-full lg:w-auto">
-            <button
-              type="button"
-              onClick={onExportPeriodJson}
-              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg border-[1.5px] border-[var(--card-income-border)] bg-[var(--card-income-bg)] hover:opacity-90 text-[var(--text-primary)] text-xs sm:text-sm font-semibold transition-opacity whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Download
-                className="w-4 h-4 text-[var(--semantic-income)] shrink-0"
-                aria-hidden="true"
-              />
-              <span>Exportar JSON do Período</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onExportFullBackupJson}
-              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg border-[1.5px] border-[var(--accent-underline)]/55 bg-[var(--bg-surface)] hover:bg-[var(--bg-surface-hover)] text-[var(--text-primary)] text-xs sm:text-sm font-semibold transition-colors text-center sm:whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Archive
-                className="w-4 h-4 text-[var(--accent-gold)] shrink-0"
-                aria-hidden="true"
-              />
-              <span>Exportar Backup Completo (Todos os Períodos)</span>
-            </button>
-
+          {/* Compact Data & Backup Dropdown */}
+          <div ref={dataMenuRef} className="relative shrink-0">
             <input
               ref={fileInputRef}
               type="file"
@@ -336,33 +354,107 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
               className="hidden"
               aria-label="Selecionar arquivos JSON para importar"
             />
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg border-[1.5px] border-[var(--card-blue-border)] bg-[var(--card-blue-bg)] hover:opacity-90 text-[var(--text-primary)] text-xs sm:text-sm font-semibold transition-opacity whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Upload
-                className="w-4 h-4 text-[var(--accent-blue)] shrink-0"
-                aria-hidden="true"
-              />
-              <span>Importar JSON(s)</span>
-            </button>
 
             <button
               type="button"
-              onClick={onOpenResetModal}
-              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg border-[1.5px] border-[var(--card-gold-border)] bg-[var(--card-gold-bg)] hover:opacity-90 text-[var(--text-primary)] text-xs sm:text-sm font-semibold transition-opacity whitespace-nowrap shrink-0 cursor-pointer"
+              data-testid="data-actions-menu-button"
+              aria-haspopup="menu"
+              aria-expanded={isDataMenuOpen}
+              aria-label="Menu de dados e backup"
+              title="Exportar, importar JSON ou limpar dados"
+              onClick={() => setIsDataMenuOpen((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border-[1.5px] border-[var(--border-strong)] bg-[var(--bg-surface)] hover:bg-[var(--bg-surface-hover)] text-[var(--text-primary)] text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-underline)]"
             >
-              <RotateCcw
-                className="w-4 h-4 text-[var(--accent-gold)] shrink-0"
+              <Database
+                className="w-4 h-4 text-[var(--accent-blue)] shrink-0"
                 aria-hidden="true"
               />
-              <span>Limpar / Modo Zero</span>
+              <span>Dados</span>
+              <ChevronDown
+                className={`w-3.5 h-3.5 text-[var(--text-muted)] transition-transform duration-150 ${
+                  isDataMenuOpen ? 'rotate-180' : ''
+                }`}
+                aria-hidden="true"
+              />
             </button>
+
+            {isDataMenuOpen && (
+              <div
+                role="menu"
+                aria-label="Ações de dados e backup"
+                data-testid="data-actions-dropdown"
+                className="absolute right-0 mt-2 w-72 sm:w-80 z-50 rounded-xl border-[1.5px] border-[var(--border-strong)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] p-1.5 space-y-1"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setIsDataMenuOpen(false);
+                    onExportPeriodJson();
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg text-left text-xs sm:text-sm font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] transition-colors cursor-pointer"
+                >
+                  <Download
+                    className="w-4 h-4 text-[var(--semantic-income)] shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span>Exportar JSON do Período</span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setIsDataMenuOpen(false);
+                    onExportFullBackupJson();
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg text-left text-xs sm:text-sm font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] transition-colors cursor-pointer"
+                >
+                  <Archive
+                    className="w-4 h-4 text-[var(--accent-gold)] shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span>Exportar Backup Completo (Todos os Períodos)</span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setIsDataMenuOpen(false);
+                    fileInputRef.current?.click();
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg text-left text-xs sm:text-sm font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] transition-colors cursor-pointer"
+                >
+                  <Upload
+                    className="w-4 h-4 text-[var(--accent-blue)] shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span>Importar JSON(s)</span>
+                </button>
+
+                <div className="border-t border-[var(--border-subtle)] my-1" />
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setIsDataMenuOpen(false);
+                    onOpenResetModal();
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg text-left text-xs sm:text-sm font-semibold text-[var(--semantic-expense)] hover:bg-[var(--semantic-expense-bg)] transition-colors cursor-pointer"
+                >
+                  <RotateCcw
+                    className="w-4 h-4 text-[var(--semantic-expense)] shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span>Limpar / Modo Zero</span>
+                </button>
+              </div>
+            )}
           </div>
         </div>
       </div>
     </>
   );
 };
-
