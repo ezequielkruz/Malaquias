@@ -134,6 +134,74 @@ export function parseBRDate(dateStr: string): {
 }
 
 /**
+ * Parses both DD/MM/YYYY (or D/M/YYYY) and YYYY-MM-DD (including ISO strings)
+ * reliably without timezone shifts or alphabetical sorting mistakes.
+ */
+export function parseFlexibleDate(dateStr: string): {
+  dia: number;
+  mes: number;
+  ano: number;
+  isValid: boolean;
+} {
+  const trimmed = String(dateStr || '').trim();
+  if (!trimmed) {
+    return { dia: 1, mes: 1, ano: 2026, isValid: false };
+  }
+
+  let dia = 1;
+  let mes = 1;
+  let ano = 2026;
+
+  const brMatch = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(trimmed);
+  if (brMatch) {
+    dia = parseInt(brMatch[1], 10);
+    mes = parseInt(brMatch[2], 10);
+    ano = parseInt(brMatch[3], 10);
+  } else {
+    const isoMatch = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s].*)?$/.exec(trimmed);
+    if (!isoMatch) {
+      return { dia: 1, mes: 1, ano: 2026, isValid: false };
+    }
+    ano = parseInt(isoMatch[1], 10);
+    mes = parseInt(isoMatch[2], 10);
+    dia = parseInt(isoMatch[3], 10);
+  }
+
+  if (mes < 1 || mes > 12 || dia < 1 || dia > 31 || ano < 1900 || ano > 2100) {
+    return { dia, mes, ano, isValid: false };
+  }
+  const dt = new Date(ano, mes - 1, dia);
+  const isValid =
+    dt.getFullYear() === ano && dt.getMonth() === mes - 1 && dt.getDate() === dia;
+
+  return { dia, mes, ano, isValid };
+}
+
+export function formatDateAsBR(ano: number, mes: number, dia: number): string {
+  return `${String(dia).padStart(2, '0')}/${String(mes).padStart(2, '0')}/${ano}`;
+}
+
+export function parseDateToUtcMs(
+  dateStr: string,
+  fallbackAno?: number,
+  fallbackMes?: number,
+): number {
+  const parsed = parseFlexibleDate(dateStr);
+  if (parsed.isValid) {
+    return Date.UTC(parsed.ano, parsed.mes - 1, parsed.dia);
+  }
+  if (
+    typeof fallbackAno === 'number' &&
+    typeof fallbackMes === 'number' &&
+    fallbackMes >= 1 &&
+    fallbackMes <= 12
+  ) {
+    return Date.UTC(fallbackAno, fallbackMes - 1, 1);
+  }
+  return 0;
+}
+
+/**
  * Masks raw input digits into DD/MM/AAAA
  */
 export function maskBRDateInput(raw: string): string {

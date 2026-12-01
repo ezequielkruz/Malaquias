@@ -21,6 +21,7 @@ import {
   parseAndMergeImportedPayloads,
   resetStoreForFreshStart,
   saveTransactionInStore,
+  sortTransactionsByDate,
   splitAmountIntoInstallments,
 } from './calculations';
 import {
@@ -31,6 +32,8 @@ import {
   maskBRDateInput,
   parseBRDate,
   parseCurrencyMaskInput,
+  parseDateToUtcMs,
+  parseFlexibleDate,
 } from './format';
 import {
   createInitialFinanceStore,
@@ -964,8 +967,13 @@ test('full backup export metadata, legacy id/updatedAt migration, and smart PC-m
   const migrated = normalizeAndMigrateStore(legacyStore, '2026-11-19T12:00:00.000Z');
   assert.equal(migrated.changed, true);
   const migTxs = migrated.store.periods['2026-11'].lancamentos;
-  assert.ok(migTxs[0].id.startsWith('tx_hash_'));
-  assert.equal(migTxs[0].updatedAt, '2026-11-19T12:00:00.000Z');
+  assert.deepEqual(
+    migTxs.map((t) => t.data),
+    ['12/11/2026', '10/11/2026', '05/11/2026'],
+  );
+  const salarioMigTx = migTxs.find((t) => t.descricao === 'Salário')!;
+  assert.ok(salarioMigTx.id.startsWith('tx_hash_'));
+  assert.equal(salarioMigTx.updatedAt, '2026-11-19T12:00:00.000Z');
   assert.ok(migrated.store.periods['2026-11'].bancos[0].id);
 
   // 2. Full backup & Period export include required metadata
@@ -993,7 +1001,7 @@ test('full backup export metadata, legacy id/updatedAt migration, and smart PC-m
     tipo: 'RECEITA',
     formaPagamento: 'PIXR',
   });
-  assert.equal(migTxs[0].id, hashA);
+  assert.equal(salarioMigTx.id, hashA);
 
   // 4. Multi-file import combining a full backup + a mobile period export
   const mobileBackupPayload = {
@@ -1173,6 +1181,162 @@ test('full backup export metadata, legacy id/updatedAt migration, and smart PC-m
   assert.equal(repeatLegacyImport.ignoredCount, 4);
   assert.equal(repeatLegacyImport.nextStore.periods['2026-11'].lancamentos.length, 4);
 });
+
+test('sortTransactionsByDate supports DD/MM/YYYY and YYYY-MM-DD, tie-breaks stably, and keeps imported/filtered lists ordered', () => {
+  // 1. Flexible date parser handles BR & ISO consistently
+  const brParsed = parseFlexibleDate('28/11/2026');
+  const isoParsed = parseFlexibleDate('2026-11-28');
+  assert.equal(brParsed.isValid, true);
+  assert.equal(isoParsed.isValid, true);
+  assert.equal(parseDateToUtcMs('28/11/2026'), parseDateToUtcMs('2026-11-28'));
+
+  // 2. Out-of-order scenario reported by user (26/11, 25/11, 28/11, 29/11, 27/11) + same-day tie-breaker
+  const sampleTxs: Transaction[] = [
+    {
+      id: 'd26',
+      updatedAt: '2026-11-26T09:00:00.000Z',
+      data: '26/11/2026',
+      mes: 11,
+      ano: 2026,
+      tipo: 'DESPESA',
+      categoria: 'ALIMENTAÇÃO',
+      descricao: 'Dia 26',
+      valor: 40,
+      obs: '',
+      formaPagamento: 'PIXD',
+      titular: 'ezequiel',
+    },
+    {
+      id: 'd25',
+      updatedAt: '2026-11-25T09:00:00.000Z',
+      data: '25/11/2026',
+      mes: 11,
+      ano: 2026,
+      tipo: 'DESPESA',
+      categoria: 'ALIMENTAÇÃO',
+      descricao: 'Dia 25',
+      valor: 30,
+      obs: '',
+      formaPagamento: 'PIXD',
+      titular: 'ezequiel',
+    },
+    {
+      id: 'd28_early',
+      updatedAt: '2026-11-28T08:00:00.000Z',
+      data: '2026-11-28',
+      mes: 11,
+      ano: 2026,
+      tipo: 'DESPESA',
+      categoria: 'TRANSPORTE',
+      descricao: 'Dia 28 manhã',
+      valor: 50,
+      obs: '',
+      formaPagamento: 'PIXD',
+      titular: 'ezequiel',
+    },
+    {
+      id: 'd29',
+      updatedAt: '2026-11-29T11:00:00.000Z',
+      data: '29/11/2026',
+      mes: 11,
+      ano: 2026,
+      tipo: 'RECEITA',
+      categoria: 'RECEITAS',
+      descricao: 'Dia 29',
+      valor: 200,
+      obs: '',
+      formaPagamento: 'PIXR',
+      titular: 'ezequiel',
+    },
+    {
+      id: 'd28_late',
+      updatedAt: '2026-11-28T19:30:00.000Z',
+      data: '28/11/2026',
+      mes: 11,
+      ano: 2026,
+      tipo: 'DESPESA',
+      categoria: 'ALIMENTAÇÃO',
+      descricao: 'Dia 28 noite',
+      valor: 75,
+      obs: '',
+      formaPagamento: 'CC',
+      titular: 'ezequiel',
+    },
+    {
+      id: 'd27',
+      updatedAt: '2026-11-27T10:00:00.000Z',
+      data: '27/11/2026',
+      mes: 11,
+      ano: 2026,
+      tipo: 'DESPESA',
+      categoria: 'CASA',
+      descricao: 'Dia 27',
+      valor: 100,
+      obs: '',
+      formaPagamento: 'PIXD',
+      titular: 'ezequiel',
+    },
+  ];
+
+  // Default DESC (most recent first; same day ties broken by updatedAt desc)
+  const descSorted = sortTransactionsByDate(sampleTxs);
+  assert.deepEqual(
+    descSorted.map((t) => t.id),
+    ['d29', 'd28_late', 'd28_early', 'd27', 'd26', 'd25'],
+  );
+
+  // Explicit ASC (oldest first; same day ties broken by updatedAt asc)
+  const ascSorted = sortTransactionsByDate(sampleTxs, 'asc');
+  assert.deepEqual(
+    ascSorted.map((t) => t.id),
+    ['d25', 'd26', 'd27', 'd28_early', 'd28_late', 'd29'],
+  );
+
+  // 3. Merging PC (26/11, 25/11) + Mobile out-of-order JSON (28/11 ISO, 29/11, 27/11) keeps store sorted
+  let pcStore = createInitialFinanceStore();
+  pcStore.activeAno = 2026;
+  pcStore.activeMes = 11;
+  pcStore = saveTransactionInStore(pcStore, { ...sampleTxs[0] }, sampleTxs[0].id).nextStore;
+  pcStore = saveTransactionInStore(pcStore, { ...sampleTxs[1] }, sampleTxs[1].id).nextStore;
+
+  const mobilePayload = {
+    appVersion: '3.10',
+    exportType: 'period',
+    periodo: '2026-11',
+    exportedAt: '2026-11-30T10:00:00.000Z',
+    transacoes: [sampleTxs[2], sampleTxs[3], sampleTxs[5]],
+  };
+
+  const merged = parseAndMergeImportedPayloads(pcStore, [
+    { name: 'celular.json', content: JSON.stringify(mobilePayload) },
+  ]);
+  assert.equal(merged.errors.length, 0);
+
+  const storedLancamentos = merged.nextStore.periods['2026-11'].lancamentos;
+  assert.deepEqual(
+    storedLancamentos.map((t) => t.data),
+    ['29/11/2026', '28/11/2026', '27/11/2026', '26/11/2026', '25/11/2026'],
+  );
+
+  // 4. Filtered results remain sorted regardless of search or direction
+  const filteredDesc = filterTransactions(storedLancamentos, {
+    search: 'Dia 2',
+  });
+  assert.deepEqual(
+    filteredDesc.map((t) => t.data),
+    ['29/11/2026', '28/11/2026', '27/11/2026', '26/11/2026', '25/11/2026'],
+  );
+
+  const filteredAsc = filterTransactions(storedLancamentos, {
+    search: 'Dia 2',
+    sortDirection: 'asc',
+  });
+  assert.deepEqual(
+    filteredAsc.map((t) => t.data),
+    ['25/11/2026', '26/11/2026', '27/11/2026', '28/11/2026', '29/11/2026'],
+  );
+});
+
 
 
 

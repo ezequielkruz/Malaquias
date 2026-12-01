@@ -12,10 +12,13 @@ import type {
 import { DEFAULT_BANKS, DEFAULT_CREDIT_CARDS } from '../data/defaults';
 import {
   computeDeterministicTransactionId,
+  formatDateAsBR,
   generateId,
   getPeriodKey,
   MONTH_ABBR,
   parseBRDate,
+  parseDateToUtcMs,
+  parseFlexibleDate,
   toTimestampMs,
 } from './format';
 
@@ -167,12 +170,61 @@ export function computeDashboardSummary(
   };
 }
 
+export type DateSortDirection = 'desc' | 'asc';
+
+/**
+ * Direção padrão de ordenação por data:
+ * - 'desc': mais recente para o mais antigo (dateB - dateA)
+ * - 'asc': mais antigo para o mais recente (dateA - dateB)
+ * Para inverter o padrão global para crescente, altere esta constante para 'asc'.
+ */
+export const DEFAULT_DATE_SORT_DIRECTION: DateSortDirection = 'desc';
+
+/**
+ * Ordena lançamentos pela coluna Data (suportando DD/MM/YYYY e YYYY-MM-DD),
+ * evitando ordenação alfabética e usando desempate estável por timestamp
+ * (createdAt / updatedAt) e índice original quando houver vários no mesmo dia.
+ */
+export function sortTransactionsByDate(
+  transactions: Transaction[],
+  direction: DateSortDirection = DEFAULT_DATE_SORT_DIRECTION,
+): Transaction[] {
+  if (transactions.length <= 1) {
+    return [...transactions];
+  }
+
+  return transactions
+    .map((tx, index) => {
+      const createdOrUpdated =
+        (tx as Transaction & { createdAt?: string }).createdAt || tx.updatedAt;
+      return {
+        tx,
+        index,
+        dateMs: parseDateToUtcMs(tx.data, tx.ano, tx.mes),
+        metaTs:
+          toTimestampMs(tx.updatedAt) ||
+          toTimestampMs(createdOrUpdated),
+      };
+    })
+    .sort((a, b) => {
+      if (a.dateMs !== b.dateMs) {
+        return direction === 'asc' ? a.dateMs - b.dateMs : b.dateMs - a.dateMs;
+      }
+      if (a.metaTs !== b.metaTs) {
+        return direction === 'asc' ? a.metaTs - b.metaTs : b.metaTs - a.metaTs;
+      }
+      return a.index - b.index;
+    })
+    .map((entry) => entry.tx);
+}
+
 export interface TransactionFilters {
   search?: string;
   tipo?: 'TODOS' | TransactionType;
   categoria?: string;
   formaPagamento?: string;
   titular?: string;
+  sortDirection?: DateSortDirection;
 }
 
 export function normalizeSearchText(input: string): string {
@@ -189,7 +241,7 @@ export function filterTransactions(
 ): Transaction[] {
   const searchNorm = normalizeSearchText(filters.search || '');
 
-  return transactions.filter((tx) => {
+  const filtered = transactions.filter((tx) => {
     if (filters.tipo && filters.tipo !== 'TODOS' && tx.tipo !== filters.tipo) {
       return false;
     }
@@ -229,10 +281,16 @@ export function filterTransactions(
     }
     return true;
   });
+
+  return sortTransactionsByDate(
+    filtered,
+    filters.sortDirection ?? DEFAULT_DATE_SORT_DIRECTION,
+  );
 }
 
 export function collectAllPeriodTransactions(
   periods: Record<string, PeriodSnapshot>,
+  direction: DateSortDirection = DEFAULT_DATE_SORT_DIRECTION,
 ): Transaction[] {
   const all: Transaction[] = [];
   for (const snap of Object.values(periods)) {
@@ -241,15 +299,7 @@ export function collectAllPeriodTransactions(
     }
   }
 
-  return all.sort((a, b) => {
-    if (a.ano !== b.ano) return b.ano - a.ano;
-    if (a.mes !== b.mes) return b.mes - a.mes;
-    const pa = parseBRDate(a.data);
-    const pb = parseBRDate(b.data);
-    const dayA = pa.isValid ? pa.dia : 0;
-    const dayB = pb.isValid ? pb.dia : 0;
-    return dayB - dayA;
-  });
+  return sortTransactionsByDate(all, direction);
 }
 
 export function saveTransactionInStore(
@@ -293,7 +343,7 @@ export function saveTransactionInStore(
 
   nextPeriods[targetKey] = {
     ...targetSnap,
-    lancamentos: nextLancamentos,
+    lancamentos: sortTransactionsByDate(nextLancamentos),
   };
 
   return {
@@ -595,6 +645,13 @@ export function normalizeAndMigrateStore(
       nextLancamentos.push({ ...tx, id, updatedAt });
     }
 
+    const sortedLancamentos = sortTransactionsByDate(nextLancamentos);
+    const rawLancamentos = Array.isArray(snap.lancamentos) ? snap.lancamentos : [];
+    const orderChanged =
+      sortedLancamentos.length !== rawLancamentos.length ||
+      sortedLancamentos.some((t, idx) => t.id !== rawLancamentos[idx]?.id);
+    if (orderChanged) changed = true;
+
     const nextBancos: BankAccount[] = (
       Array.isArray(snap.bancos) ? snap.bancos : []
     ).map((bank) => {
@@ -606,7 +663,7 @@ export function normalizeAndMigrateStore(
 
     nextPeriods[key] = {
       ...snap,
-      lancamentos: nextLancamentos,
+      lancamentos: sortedLancamentos,
       bancos: nextBancos,
       metas: snap.metas || {},
     };
@@ -639,7 +696,7 @@ export function buildPeriodExportPayload(
     exportedAt,
     periodo: snapshot.periodoKey,
     exportadoEm: exportedAt,
-    transacoes: snapshot.lancamentos.map((tx) => ({
+    transacoes: sortTransactionsByDate(snapshot.lancamentos).map((tx) => ({
       ...tx,
       id:
         tx.id ||
@@ -1024,7 +1081,7 @@ export function parseAndMergeImportedPayloads(
     for (const rawTx of rawTransactions) {
       if (!rawTx || typeof rawTx !== 'object') continue;
 
-      const parsedDate = parseBRDate(rawTx.data || '');
+      const parsedDate = parseFlexibleDate(rawTx.data || '');
       const txMes = parsedDate.isValid ? parsedDate.mes : rawTx.mes || mes;
       const txAno = parsedDate.isValid ? parsedDate.ano : rawTx.ano || ano;
       const tipo: TransactionType = rawTx.tipo === 'RECEITA' ? 'RECEITA' : 'DESPESA';
@@ -1033,8 +1090,9 @@ export function parseAndMergeImportedPayloads(
       const titularName = String(rawTx.titular || 'ezequiel').trim();
       const formaName = String(rawTx.formaPagamento || 'PIXD').trim();
       const valorNum = Number(rawTx.valor) || 0;
-      const formattedData =
-        rawTx.data && String(rawTx.data).trim()
+      const formattedData = parsedDate.isValid
+        ? formatDateAsBR(parsedDate.ano, parsedDate.mes, parsedDate.dia)
+        : rawTx.data && String(rawTx.data).trim()
           ? String(rawTx.data).trim()
           : `01/${String(txMes).padStart(2, '0')}/${txAno}`;
 
@@ -1243,6 +1301,14 @@ export function parseAndMergeImportedPayloads(
     } catch {
       errors.push(`Erro ao ler JSON de "${file.name}".`);
     }
+  }
+
+  // Garante ordenação cronológica em todos os períodos após importação/mesclagem
+  for (const [pKey, snap] of Object.entries(nextPeriods)) {
+    nextPeriods[pKey] = {
+      ...snap,
+      lancamentos: sortTransactionsByDate(snap.lancamentos),
+    };
   }
 
   const importedPeriods = Array.from(importedPeriodsSet).sort();
@@ -1562,7 +1628,7 @@ export function addTransactionsBatchToStore(
     );
     nextPeriods[key] = {
       ...targetSnap,
-      lancamentos: [...newTxs, ...targetSnap.lancamentos],
+      lancamentos: sortTransactionsByDate([...newTxs, ...targetSnap.lancamentos]),
     };
   }
 
